@@ -1,8 +1,8 @@
 /**
- * Capability audit: declared tool access, hooks that execute shell commands,
- * and bundled scripts scanned for network calls, pipe-to-shell, secret env
- * reads, out-of-tree writes, destructive deletes, and eval/exec of downloaded
- * content.
+ * Capability audit: declared skill tool access and bundled scripts scanned
+ * for network calls, pipe-to-shell, secret env reads, out-of-tree writes,
+ * destructive deletes, and eval/exec of downloaded content. The same line
+ * rules run over every command the surfaces check extracts from manifests.
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -132,25 +132,68 @@ const LINE_RULES: LineRule[] = [
   },
 ];
 
-function scanText(text: string, relFile: string, context: string): Finding[] {
+/**
+ * Comment syntax of the text being scanned. Comment lines are skipped only in
+ * languages where they really are comments: in shell, `//bin/sh -c ...` is a
+ * command, and in JavaScript `#field = ...` is code.
+ */
+export type ScriptLanguage = 'shell' | 'hash' | 'slash';
+
+const HASH_COMMENT_EXTENSIONS = new Set(['.py', '.rb', '.pl', '.ps1']);
+const SLASH_COMMENT_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts']);
+
+/**
+ * A call that can execute a shell command from JavaScript, TypeScript,
+ * Python, Ruby, or Perl source. Without one on the line, shell download
+ * syntax in such a file is text (a test string, a message, documentation).
+ */
+const EXEC_SINK =
+  /\b(eval|exec\w*|spawn\w*|system|popen|Popen|check_output|check_call|call|run|shell_exec|passthru)\s*\(|child_process|subprocess|os\.system|shell\s*=\s*True/;
+
+const SHELL_DOWNLOAD_RULES = new Set(['capability/pipe-to-shell', 'capability/eval-download']);
+
+function isCommentLine(trimmed: string, language: ScriptLanguage): boolean {
+  if (language === 'slash') return trimmed.startsWith('//');
+  return trimmed.startsWith('#') && !trimmed.startsWith('#!');
+}
+
+/**
+ * Run the line rules over `text`. `line`, when given, is reported for every
+ * finding instead of the line within `text` (used for commands extracted from
+ * a manifest, where the manifest line is the useful location).
+ */
+export function scanText(
+  text: string,
+  relFile: string,
+  context: string,
+  language: ScriptLanguage = 'shell',
+  line?: number,
+): Finding[] {
   const findings: Finding[] = [];
   const seen = new Set<string>(); // one finding per (rule, file)
   const { lines, truncatedLines } = splitLinesCapped(text);
   if (truncatedLines.length > 0) findings.push(truncationFinding(relFile, truncatedLines));
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const trimmed = line.trim();
-    if (trimmed.startsWith('#') && !trimmed.startsWith('#!')) continue; // shell/python comments
-    if (trimmed.startsWith('//')) continue;
+    const current = lines[i];
+    if (isCommentLine(current.trim(), language)) continue;
     // A pipe-to-shell / eval-download match on THIS line subsumes the generic
     // network-call rule for THIS line only (other lines still report freely).
     let networkSubsumedHere = false;
     for (const rule of LINE_RULES) {
       if (rule.ruleId === 'capability/network-call' && networkSubsumedHere) continue;
       if (seen.has(rule.ruleId)) continue;
-      if (rule.matcher ? rule.matcher(line) : rule.pattern!.test(line)) {
+      if (rule.matcher ? rule.matcher(current) : rule.pattern!.test(current)) {
         seen.add(rule.ruleId);
-        findings.push(finding(rule.ruleId, rule.severity, `${context} ${rule.message}`, relFile, i + 1));
+        const textOnly = language !== 'shell' && SHELL_DOWNLOAD_RULES.has(rule.ruleId) && !EXEC_SINK.test(current);
+        findings.push(
+          finding(
+            rule.ruleId,
+            textOnly ? 'warning' : rule.severity,
+            `${context} ${rule.message}${textOnly ? ' (as text, with no exec call on the line)' : ''}`,
+            relFile,
+            line ?? i + 1,
+          ),
+        );
         if (rule.ruleId === 'capability/pipe-to-shell' || rule.ruleId === 'capability/eval-download') {
           networkSubsumedHere = true;
         }
@@ -158,6 +201,18 @@ function scanText(text: string, relFile: string, context: string): Finding[] {
     }
   }
   return findings;
+}
+
+/** Comment syntax for a bundled script, from its extension or shebang. */
+export function scriptLanguage(abs: string, text: string): ScriptLanguage {
+  const ext = path.extname(abs).toLowerCase();
+  if (SLASH_COMMENT_EXTENSIONS.has(ext)) return 'slash';
+  if (HASH_COMMENT_EXTENSIONS.has(ext)) return 'hash';
+  if (ext !== '') return 'shell';
+  const shebang = /^#!([^\n]*)/.exec(text)?.[1] ?? '';
+  if (/\b(node|nodejs|deno|bun|tsx|ts-node)\b/.test(shebang)) return 'slash';
+  if (/\b(python[0-9.]*|ruby|perl|pwsh)\b/.test(shebang)) return 'hash';
+  return 'shell';
 }
 
 function isScriptFile(abs: string, rel: string): boolean {
@@ -182,30 +237,9 @@ function isScriptFile(abs: string, rel: string): boolean {
   }
 }
 
-interface HookCommand {
-  event: string;
-  command: string;
-}
-
-function extractHookCommands(parsed: unknown): HookCommand[] {
-  const out: HookCommand[] = [];
-  if (typeof parsed !== 'object' || parsed === null) return out;
-  const hooks = (parsed as Record<string, unknown>)['hooks'] ?? parsed;
-  if (typeof hooks !== 'object' || hooks === null) return out;
-  for (const [event, matchers] of Object.entries(hooks as Record<string, unknown>)) {
-    if (!Array.isArray(matchers)) continue;
-    for (const matcher of matchers) {
-      const inner = (matcher as Record<string, unknown>)?.['hooks'];
-      if (!Array.isArray(inner)) continue;
-      for (const hook of inner) {
-        const h = hook as Record<string, unknown>;
-        if (h?.['type'] === 'command' && typeof h['command'] === 'string') {
-          out.push({ event, command: h['command'] });
-        }
-      }
-    }
-  }
-  return out;
+/** True when a tool list grants unscoped shell access or every tool. */
+export function isBroadToolGrant(tools: string): boolean {
+  return /(^|\s|,)["']?\*["']?(\s|,|$)/.test(tools) || /\bBash\b(?!\s*\((?!\s*\*?\s*\)))/.test(tools);
 }
 
 export function capabilityCheck(ctx: CheckContext): Finding[] {
@@ -227,7 +261,7 @@ export function capabilityCheck(ctx: CheckContext): Finding[] {
     const tools = fm['allowed-tools'];
     if (tools) {
       findings.push(finding('capability/allowed-tools', 'info', `skill declares allowed-tools: ${tools}`, relSkill));
-      if (/(^|\s|,)\*(\s|,|$)/.test(tools) || /\bBash\b(?!\s*\()/.test(tools)) {
+      if (isBroadToolGrant(tools)) {
         findings.push(
           finding(
             'capability/broad-tools',
@@ -240,41 +274,15 @@ export function capabilityCheck(ctx: CheckContext): Finding[] {
     }
   }
 
-  // 2. Hooks that execute shell commands.
-  for (const entry of ctx.files) {
-    if (entry.isSymlink) continue;
-    if (!/(^|\/)hooks\/.*\.json$|(^|\/)hooks\.json$/.test(entry.rel)) continue;
-    const text = readTextChecked(entry, findings);
-    if (text === null) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      findings.push(finding('capability/hook-json-invalid', 'warning', 'hook file is not valid JSON', entry.rel));
-      continue;
-    }
-    for (const hook of extractHookCommands(parsed)) {
-      const preview = hook.command.length > 100 ? hook.command.slice(0, 100) + '…' : hook.command;
-      findings.push(
-        finding(
-          'capability/hook-shell-command',
-          'warning',
-          `${hook.event} hook executes a shell command automatically: ${preview}`,
-          entry.rel,
-        ),
-      );
-      findings.push(...scanText(hook.command, entry.rel, `${hook.event} hook command`));
-    }
-  }
-
-  // 3. Bundled scripts.
+  // 2. Bundled scripts. Hooks, MCP/LSP servers, settings, slash commands,
+  //    and package scripts are analyzed by the surfaces check.
   for (const entry of ctx.files) {
     if (entry.isSymlink) continue;
     if (!isScriptFile(entry.abs, entry.rel)) continue;
     if (isBinaryFile(entry.abs)) continue;
     const text = readTextChecked(entry, findings);
     if (text === null) continue;
-    findings.push(...scanText(text, entry.rel, 'bundled script'));
+    findings.push(...scanText(text, entry.rel, 'bundled script', scriptLanguage(entry.abs, text)));
   }
 
   return findings;

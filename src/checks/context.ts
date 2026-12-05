@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { decodeUtf8Fatal, MAX_SCAN_FILE_BYTES } from '../io.js';
-import type { ArtifactType, Finding, PluginRef, Severity, SkillRef } from '../types.js';
+import type { ArtifactType, Finding, MarketplaceRef, PluginRef, Severity, SkillRef } from '../types.js';
 import type { WalkEntry } from '../walk.js';
 
 export interface CheckContext {
@@ -12,6 +12,8 @@ export interface CheckContext {
   plugins: PluginRef[];
   /** All files under the artifact root (symlinks not followed). */
   files: WalkEntry[];
+  /** The root marketplace manifest, when the artifact has one. */
+  marketplace?: MarketplaceRef;
 }
 
 export type Check = (ctx: CheckContext) => Finding[];

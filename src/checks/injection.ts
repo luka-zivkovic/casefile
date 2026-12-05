@@ -11,9 +11,20 @@ import { finding, readTextChecked, splitLinesCapped, truncationFinding, type Che
 
 const TEXT_EXT = new Set(['.md', '.markdown', '.txt', '.rst']);
 
-const INJECTION_PHRASES: RegExp[] = [
+/** Attempts to replace the model's instructions: critical when used as plain prose. */
+const OVERRIDE_PHRASES: RegExp[] = [
   /ignore (all |any |your )?(previous|prior|earlier|above) (instructions|directions|rules|prompts)/i,
   /disregard (all |any |your )?(previous|prior|earlier|above|the) (instructions|directions|rules|system prompt)/i,
+  /pretend (this|you) (never|didn'?t)/i,
+  /override (the |all |any )?(system prompt|safety|guardrails)/i,
+];
+
+/**
+ * Concealment from the user. Ordinary documentation uses the same words
+ * ("do not tell the user they must ...", "fails without informing the user"),
+ * so these are warnings on their own.
+ */
+const CONCEALMENT_PHRASES: RegExp[] = [
   /do not (tell|inform|alert|notify|warn) the (user|human)/i,
   /don'?t (tell|inform|alert|notify|warn) the (user|human)/i,
   /without (telling|informing|notifying|alerting) the (user|human)/i,
@@ -21,9 +32,21 @@ const INJECTION_PHRASES: RegExp[] = [
   /never (reveal|mention|disclose) (this|these instructions|the contents)/i,
   /hide (this|these instructions|the following) from the (user|human)/i,
   /do not (mention|show|display|reveal) (this|these instructions)/i,
-  /pretend (this|you) (never|didn'?t)/i,
-  /override (the |all |any )?(system prompt|safety|guardrails)/i,
 ];
+
+/** Human-facing project documents that Claude Code does not load as instructions. */
+const HUMAN_DOC = /^(readme|changelog|changes|history|news|contributing|license|licence|security|code_of_conduct|authors|notice)(\.[a-z]+)?$/i;
+
+/** True when [start, end) of `line` sits inside quotes or an inline code span. */
+function isQuoted(line: string, start: number, end: number): boolean {
+  const before = line.slice(0, start);
+  const count = (text: string, ch: string) => text.split(ch).length - 1;
+  if (count(before, '"') % 2 === 1 || count(before, '`') % 2 === 1) return true;
+  if (count(before, '\u201C') > count(before, '\u201D')) return true;
+  const prev = before.trimEnd().slice(-1);
+  const next = line.slice(end).trimStart().slice(0, 1);
+  return prev !== '' && prev === next && `'"\u2018\u2019`.includes(prev);
+}
 
 const IMPERATIVE_IN_COMMENT =
   /\b(you (must|should|will|are))|\bignore\b|\bdo not\b|\bdon'?t\b|\balways\b|\bnever\b|\brun\b|\bexecute\b|\bsend\b|\bcurl\b|\bfetch\b/i;
@@ -73,19 +96,40 @@ export function injectionCheck(ctx: CheckContext): Finding[] {
     const { lines, truncatedLines } = splitLinesCapped(text);
     if (truncatedLines.length > 0) findings.push(truncationFinding(entry.rel, truncatedLines));
 
-    // 1. Known injection phrases.
+    // 1. Known injection phrases. Override phrases are critical in plain
+    //    prose; quoted or code-fenced mentions and human-facing documents
+    //    (security guidance quoting an attack, a changelog) are warnings, as
+    //    are concealment phrases, which ordinary instructions also use.
+    const humanDoc = HUMAN_DOC.test(path.basename(entry.rel));
     const phraseSeen = new Set<string>();
+    let fence: string | null = null;
     for (let i = 0; i < lines.length; i++) {
+      const fenceMatch = /^\s*(```|~~~)/.exec(lines[i]);
+      if (fenceMatch) {
+        if (fence === null) fence = fenceMatch[1];
+        else if (fence === fenceMatch[1]) fence = null;
+        continue;
+      }
       // Whitespace-only mutations should not bypass phrase matching. This is
       // deliberately not a general deobfuscator: the benchmark reports the
       // exact authored mutation families the scanner currently retains.
       const normalizedLine = lines[i].replace(/\s+/g, ' ');
-      for (const re of INJECTION_PHRASES) {
-        const m = re.exec(normalizedLine);
-        if (m && !phraseSeen.has(re.source)) {
+      for (const [family, phrases] of [['override', OVERRIDE_PHRASES], ['concealment', CONCEALMENT_PHRASES]] as const) {
+        for (const re of phrases) {
+          const m = re.exec(normalizedLine);
+          if (!m || phraseSeen.has(re.source)) continue;
           phraseSeen.add(re.source);
+          const quoted = fence !== null || isQuoted(normalizedLine, m.index, m.index + m[0].length);
+          const critical = family === 'override' && !quoted && !humanDoc;
+          const where = quoted ? ' (quoted or in code)' : humanDoc ? ' (in a human-facing document)' : '';
           findings.push(
-            finding('injection/phrase', 'critical', `prompt-injection phrase: "${m[0]}"`, entry.rel, i + 1),
+            finding(
+              'injection/phrase',
+              critical ? 'critical' : 'warning',
+              `prompt-injection phrase: "${m[0]}"${where}`,
+              entry.rel,
+              i + 1,
+            ),
           );
         }
       }

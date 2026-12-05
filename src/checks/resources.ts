@@ -110,7 +110,7 @@ export function resourceCheck(ctx: CheckContext): Finding[] {
       }
       if (!exists) {
         findings.push(
-          finding('resources/missing-resource', 'critical', `referenced resource is missing: ${rel}`, relSkill),
+          finding('resources/missing-resource', 'warning', `referenced resource is missing: ${rel}`, relSkill),
         );
       }
     }

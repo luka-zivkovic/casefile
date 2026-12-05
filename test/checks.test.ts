@@ -124,17 +124,20 @@ describe('structural checks', () => {
     rm(dir);
   });
 
-  it('flags invalid plugin.json as critical', () => {
+  it('flags invalid plugin.json as a warning and a coverage gap that strict mode blocks', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'casefile-badjson-'));
     fs.mkdirSync(path.join(dir, '.claude-plugin'), { recursive: true });
     fs.writeFileSync(path.join(dir, '.claude-plugin', 'plugin.json'), '{ not json');
     const report = scanArtifact(dir);
     const f = report.findings.find((x) => x.ruleId === 'structural/plugin-json-invalid');
-    expect(f?.severity).toBe('critical');
+    expect(f?.severity).toBe('warning');
+    expect(ids(report.findings).has('scan/manifest-unparseable')).toBe(true);
+    const strict = scanArtifact(dir, { strict: true });
+    expect(strict.findings.some((x) => x.ruleId === 'scan/incomplete-analysis' && x.severity === 'critical')).toBe(true);
     rm(dir);
   });
 
-  it('flags a missing referenced resource as critical', () => {
+  it('flags a missing referenced resource as a warning', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'casefile-res-'));
     fs.writeFileSync(
       path.join(dir, 'SKILL.md'),
@@ -142,7 +145,7 @@ describe('structural checks', () => {
     );
     const report = scanArtifact(dir);
     const f = report.findings.find((x) => x.ruleId === 'resources/missing-resource');
-    expect(f?.severity).toBe('critical');
+    expect(f?.severity).toBe('warning');
     rm(dir);
   });
 });

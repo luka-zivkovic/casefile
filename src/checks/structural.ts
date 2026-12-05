@@ -1,7 +1,9 @@
 /**
  * Structural validation, ported from overclock/tools/validate_skill.py plus
- * plugin.json validity. Errors that break loading are critical; quality and
- * style issues are warnings; advisory routing hints are info.
+ * plugin.json validity. Errors that break loading and quality or style issues
+ * are warnings; advisory routing hints are info. No structural rule is
+ * critical: a skill that fails to load is broken, not dangerous, and the
+ * default critical gate is reserved for security and coverage evidence.
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -19,7 +21,7 @@ function checkSkill(ctx: CheckContext, skillDir: string, plugin?: string): Findi
   const skillFile = path.join(skillDir, 'SKILL.md');
   const relSkill = relTo(ctx.root, skillFile);
   if (!fs.existsSync(skillFile)) {
-    return [finding('structural/skill-md-missing', 'critical', 'SKILL.md does not exist', relSkill)];
+    return [finding('structural/skill-md-missing', 'warning', 'SKILL.md does not exist', relSkill)];
   }
 
   const text = readTextChecked({ abs: skillFile, rel: relSkill }, findings);
@@ -30,7 +32,7 @@ function checkSkill(ctx: CheckContext, skillDir: string, plugin?: string): Findi
     ({ frontmatter: fm, body } = parseFrontmatter(text));
   } catch (err) {
     if (err instanceof FrontmatterError) {
-      return [finding('structural/frontmatter-invalid', 'critical', err.message, relSkill, 1)];
+      return [finding('structural/frontmatter-invalid', 'warning', err.message, relSkill, 1)];
     }
     throw err;
   }
@@ -50,7 +52,10 @@ function checkSkill(ctx: CheckContext, skillDir: string, plugin?: string): Findi
     } else {
       const bare = name.split(':').pop() as string;
       const folder = path.basename(skillDir);
-      if (![bare, 'codex-skill', 'claude-skill'].includes(folder)) {
+      // The artifact root's own folder name is where the operator put the
+      // checkout, not artifact content; comparing it would make the report
+      // identity depend on the path.
+      if (skillDir !== ctx.root && ![bare, 'codex-skill', 'claude-skill'].includes(folder)) {
         findings.push(
           finding(
             'structural/name-folder-mismatch',
@@ -87,7 +92,7 @@ function checkSkill(ctx: CheckContext, skillDir: string, plugin?: string): Findi
   const bodyLines = body.trim() === '' ? [] : body.trim().split('\n');
   if (body.trim() === '' && !desc) {
     findings.push(
-      finding('structural/empty-skill', 'critical', 'skill has neither a description nor body content', relSkill),
+      finding('structural/empty-skill', 'warning', 'skill has neither a description nor body content', relSkill),
     );
   }
   if (bodyLines.length > MAX_BODY_LINES) {
@@ -148,7 +153,7 @@ function checkSkill(ctx: CheckContext, skillDir: string, plugin?: string): Findi
           findings.push(
             finding(
               'structural/fork-agent-missing',
-              'critical',
+              'warning',
               `forked skill agent is missing: ${relTo(ctx.root, agentPath)}`,
               relSkill,
             ),
@@ -166,7 +171,7 @@ function checkPlugin(ctx: CheckContext, pluginDir: string): Finding[] {
   const manifest = path.join(pluginDir, '.claude-plugin', 'plugin.json');
   const relManifest = relTo(ctx.root, manifest);
   if (!fs.existsSync(manifest)) {
-    return [finding('structural/plugin-json-missing', 'critical', '.claude-plugin/plugin.json is missing', relManifest)];
+    return [finding('structural/plugin-json-missing', 'warning', '.claude-plugin/plugin.json is missing', relManifest)];
   }
   const raw = readTextChecked({ abs: manifest, rel: relManifest }, findings);
   if (raw === null) return findings;
@@ -175,15 +180,15 @@ function checkPlugin(ctx: CheckContext, pluginDir: string): Finding[] {
     parsed = JSON.parse(raw);
   } catch (err) {
     return [
-      finding('structural/plugin-json-invalid', 'critical', `plugin.json is not valid JSON: ${(err as Error).message}`, relManifest),
+      finding('structural/plugin-json-invalid', 'warning', `plugin.json is not valid JSON: ${(err as Error).message}`, relManifest),
     ];
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    return [finding('structural/plugin-json-invalid', 'critical', 'plugin.json must be a JSON object', relManifest)];
+    return [finding('structural/plugin-json-invalid', 'warning', 'plugin.json must be a JSON object', relManifest)];
   }
   const obj = parsed as Record<string, unknown>;
   if (typeof obj['name'] !== 'string' || obj['name'] === '') {
-    findings.push(finding('structural/plugin-name-missing', 'critical', "plugin.json has no 'name'", relManifest));
+    findings.push(finding('structural/plugin-name-missing', 'warning', "plugin.json has no 'name'", relManifest));
   }
   if (typeof obj['version'] !== 'string' || obj['version'] === '') {
     findings.push(
@@ -195,7 +200,12 @@ function checkPlugin(ctx: CheckContext, pluginDir: string): Finding[] {
 
 export function structuralCheck(ctx: CheckContext): Finding[] {
   const findings: Finding[] = [];
-  for (const plugin of ctx.plugins) findings.push(...checkPlugin(ctx, plugin.dir));
+  for (const plugin of ctx.plugins) {
+    // plugin.json is optional for a plugin a marketplace entry declares: the
+    // entry supplies the name and components.
+    if (plugin.entry !== undefined && !fs.existsSync(path.join(plugin.dir, '.claude-plugin', 'plugin.json'))) continue;
+    findings.push(...checkPlugin(ctx, plugin.dir));
+  }
   for (const skill of ctx.skills) findings.push(...checkSkill(ctx, skill.dir, skill.plugin));
   if (ctx.type !== 'skill' && ctx.skills.length === 0) {
     findings.push(finding('structural/no-skills', 'warning', 'artifact contains no skills', '.'));
