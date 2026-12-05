@@ -54,23 +54,90 @@ function isItem(text: string): boolean {
 
 function unquote(text: string): string {
   if (text.startsWith('"')) return doubleQuoted(text);
-  if (text.startsWith("'")) return text.slice(1, -1).replace(/''/g, "'");
+  if (text.startsWith("'")) return singleQuoted(text);
   return text;
 }
 
+const ESCAPES = new Map<string, string>([
+  ['0', '\0'],
+  ['a', '\x07'],
+  ['b', '\b'],
+  ['t', '\t'],
+  ['\t', '\t'],
+  ['n', '\n'],
+  ['v', '\v'],
+  ['f', '\f'],
+  ['r', '\r'],
+  ['e', '\x1b'],
+  [' ', ' '],
+  ['"', '"'],
+  ['/', '/'],
+  ['\\', '\\'],
+  ['N', '\x85'],
+  ['_', '\xa0'],
+  ['L', '\u2028'],
+  ['P', '\u2029'],
+]);
+const HEX_DIGITS = new Map([
+  ['x', 2],
+  ['u', 4],
+  ['U', 8],
+]);
+
+/** A double-quoted scalar that closes at the end of `text`, with YAML escapes resolved. */
 function doubleQuoted(text: string): string {
-  if (text.length < 2 || !text.endsWith('"')) throw new Unsupported();
-  try {
-    return JSON.parse(text) as string;
-  } catch {
-    // YAML escapes JSON lacks (\x41, \e, \0, ...): keep the text with backslashes resolved literally.
-    return text.slice(1, -1).replace(/\\(.)/g, '$1');
+  let out = '';
+  for (let i = 1; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      if (i !== text.length - 1) throw new Unsupported();
+      return out;
+    }
+    if (ch !== '\\') {
+      out += ch;
+      continue;
+    }
+    const escape = text[++i];
+    const simple = escape === undefined ? undefined : ESCAPES.get(escape);
+    if (simple !== undefined) {
+      out += simple;
+      continue;
+    }
+    const width = escape === undefined ? undefined : HEX_DIGITS.get(escape);
+    const digits = width === undefined ? '' : text.slice(i + 1, i + 1 + width);
+    if (width === undefined || !new RegExp(`^[0-9a-fA-F]{${width}}$`).test(digits)) throw new Unsupported();
+    const code = parseInt(digits, 16);
+    if (code > 0x10ffff) throw new Unsupported();
+    out += String.fromCodePoint(code);
+    i += width;
   }
+  throw new Unsupported(); // never closed on this line
+}
+
+/** A single-quoted scalar that closes at the end of `text` (`''` is a quote). */
+function singleQuoted(text: string): string {
+  let out = '';
+  for (let i = 1; i < text.length; i++) {
+    if (text[i] !== "'") {
+      out += text[i];
+    } else if (text[i + 1] === "'") {
+      out += "'";
+      i++;
+    } else {
+      if (i !== text.length - 1) throw new Unsupported();
+      return out;
+    }
+  }
+  throw new Unsupported();
 }
 
 /** One-line flow collections: `[a, "b", {c: d}]`. */
+/** Deeper nesting than this is not read (and cannot exhaust the stack). */
+const MAX_DEPTH = 64;
+
 class Flow {
   private i = 0;
+  private depth = 0;
   constructor(private readonly text: string) {}
 
   parse(): unknown {
@@ -85,6 +152,15 @@ class Flow {
   }
 
   private value(stops: string): unknown {
+    if (++this.depth > MAX_DEPTH) throw new Unsupported();
+    try {
+      return this.item(stops);
+    } finally {
+      this.depth--;
+    }
+  }
+
+  private item(stops: string): unknown {
     this.space();
     const ch = this.text[this.i];
     if (ch === '[') {
@@ -154,10 +230,7 @@ class Flow {
 function scalar(text: string): unknown {
   const ch = text[0];
   if (ch === '[' || ch === '{') return new Flow(text).parse();
-  if (ch === '"' || ch === "'") {
-    if (text.length < 2 || text[text.length - 1] !== ch) throw new Unsupported();
-    return unquote(text);
-  }
+  if (ch === '"' || ch === "'") return unquote(text);
   if ('&*!%@`?'.includes(ch)) throw new Unsupported();
   return text;
 }
@@ -165,6 +238,7 @@ function scalar(text: string): unknown {
 class Reader {
   private readonly lines: Line[];
   private i = 0;
+  private depth = 0;
 
   constructor(text: string) {
     this.lines = text.split(/\r?\n/).map((raw) => {
@@ -189,6 +263,15 @@ class Reader {
   }
 
   private node(indent: number): unknown {
+    if (++this.depth > MAX_DEPTH) throw new Unsupported();
+    try {
+      return this.block(indent);
+    } finally {
+      this.depth--;
+    }
+  }
+
+  private block(indent: number): unknown {
     const line = this.peek();
     if (line === undefined || line.indent < indent) return null;
     if (isItem(line.text)) return this.sequence(line.indent);
@@ -270,15 +353,19 @@ export function parseYamlSubset(text: string): unknown {
   try {
     return new Reader(text).document();
   } catch (error) {
-    if (error instanceof Unsupported) return undefined;
+    if (error instanceof Unsupported || error instanceof RangeError) return undefined;
     throw error;
   }
 }
 
 /**
  * The value of a top-level frontmatter key, read with the subset above, or
- * `undefined` when the key is absent. Returns `{ unreadable: true }` when the
- * key is present but its YAML is outside the subset.
+ * `undefined` when the key is absent. The key may be quoted, with escapes.
+ * Returns `{ unreadable: true }` when the key is present but its YAML is
+ * outside the subset, when it is declared more than once, or when the
+ * frontmatter has a top-level line that could declare it in a form this
+ * reader does not follow (a complex key, a merge key, a flow mapping, an
+ * anchor, alias, or tag).
  */
 export function frontmatterValue(text: string, key: string): { value: unknown; line: number } | { unreadable: true; line: number } | undefined {
   const lines = text.split(/\r?\n/);
@@ -291,11 +378,35 @@ export function frontmatterValue(text: string, key: string): { value: unknown; l
     }
   }
   if (end < 0) return undefined;
-  const start = lines.findIndex((l, i) => i > 0 && i < end && new RegExp(`^${key}\\s*:`).test(l));
-  if (start < 0) return undefined;
+  const content = (i: number) => lines[i].trim() !== '' && !lines[i].trimStart().startsWith('#');
+  let top = -1;
+  for (let i = 1; i < end && top < 0; i++) if (content(i)) top = lines[i].length - lines[i].trimStart().length;
+  if (top < 0) return undefined;
+  let start = -1;
+  let opaque = -1;
+  for (let i = 1; i < end; i++) {
+    if (!content(i) || lines[i].length - lines[i].trimStart().length !== top) continue;
+    const line = stripComment(lines[i]).trim();
+    if (isItem(line)) continue;
+    let found: string | undefined;
+    try {
+      found = keyOf(line)?.[0];
+    } catch (error) {
+      if (!(error instanceof Unsupported)) throw error;
+    }
+    if (found === undefined || found === '<<' || /^[?{[&*!%]/.test(line)) {
+      if (found === undefined && !/^[?{[&*!%<]/.test(line)) continue; // a stray line Claude Code's reader would reject too
+      if (opaque < 0) opaque = i;
+      continue;
+    }
+    if (found !== key) continue;
+    if (start >= 0) return { unreadable: true, line: i + 1 };
+    start = i;
+  }
+  if (start < 0) return opaque >= 0 ? { unreadable: true, line: opaque + 1 } : undefined;
   let stop = start + 1;
-  while (stop < end && (lines[stop].trim() === '' || /^\s/.test(lines[stop]) || /^-(?:\s|$)/.test(lines[stop]) || /^#/.test(lines[stop]))) stop++;
+  while (stop < end && (!content(stop) || lines[stop].length - lines[stop].trimStart().length > top || /^-(?:\s|$)/.test(lines[stop].trimStart()))) stop++;
   const parsed = parseYamlSubset(lines.slice(start, stop).join('\n'));
-  if (parsed === undefined || typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { unreadable: true, line: start + 1 };
+  if (parsed === undefined || typeof parsed !== 'object' || parsed === null || Array.isArray(parsed) || !(key in parsed)) return { unreadable: true, line: start + 1 };
   return { value: (parsed as Record<string, unknown>)[key], line: start + 1 };
 }

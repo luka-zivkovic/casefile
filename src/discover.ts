@@ -131,9 +131,12 @@ function listedSkillDirs(plugin: PluginRef, artifactRoot: string): string[] {
   } catch {
     return out;
   }
+  const seen = new Set<string>();
   for (const p of declaredSkillPaths(plugin)) {
     if (typeof p !== 'string' || p === '' || path.isAbsolute(p)) continue;
     const dir = path.resolve(plugin.dir, p.replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, './'));
+    if (seen.has(dir)) continue;
+    seen.add(dir);
     if (!isWithin(artifactRoot, dir) || directPath(artifactRoot, realRoot, dir) !== 'direct') continue;
     if (isSkillDir(dir)) out.push(dir);
     else out.push(...findSkillDirs(dir));

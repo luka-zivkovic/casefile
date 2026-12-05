@@ -31,8 +31,11 @@ All notable changes to Casefile are recorded here.
   a coverage gap (`scan/manifest-unparseable`).
 - Further surfaces and gaps:
   - `hooks` and `mcpServers` declared in skill, command, and agent
-    frontmatter are analyzed like manifest declarations; YAML outside the
-    supported subset is a `scan/manifest-unparseable` gap;
+    frontmatter are analyzed like manifest declarations, with quoted keys
+    and double-quoted escapes resolved; YAML outside the supported subset
+    (anchors, aliases, tags, merge and complex keys, multi-line plain or
+    quoted scalars, a key declared twice, deep nesting) is a
+    `scan/manifest-unparseable` gap;
   - an agent with `permissionMode: bypassPermissions` is reported
     (`capability/settings-permission-bypass`, warning);
   - skill paths listed in `plugin.json` `skills` or a marketplace entry are
@@ -64,16 +67,18 @@ All notable changes to Casefile are recorded here.
   - fork bombs;
   - capture and paste endpoints, and public raw-IP URLs.
 
-  File signals cover password-protected zip archives (the central directory
-  is read from the end record, so prepended data does not hide an entry),
+  File signals cover password-protected zip archives (each central directory
+  is read from its end record, so prepended data or an archive joined to
+  another does not hide an entry),
   Python bytecode without source, and whitespace padding in model-facing
   text.
 
   Each rule first runs on the line without its detection patterns: comments,
   the arguments of search commands (`grep`, `rg`, `Select-String`,
   `findstr`) and pattern calls (`re.search(...)`, `.includes(...)`), regex
-  literals, and strings that read as a regex. A match found only once those
-  are put back is a warning "(in a detection pattern)". A match in a
+  literals, and strings that read as a regex when no code on or near the
+  line runs a string. A match found only once those are put back is a
+  warning "(in a detection pattern)". A match in a
   human-facing document (a README-like file that its skill's `SKILL.md`
   does not name), or in a code block presented as an example to avoid, is
   also a warning. A line that is only a triple-backtick span

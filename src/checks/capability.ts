@@ -153,6 +153,7 @@ const EXEC_SINK =
   /\b(eval|exec\w*|spawn\w*|system|popen|Popen|check_output|check_call|call|run|shell_exec|passthru)\s*\(|child_process|subprocess|os\.system|shell\s*=\s*True|\bqx\s*[({[\/|!'"]|%x[({[]|\bIO\.popen\b|\bOpen3\b/;
 /** Ruby and Perl backticks run their contents as a shell command. */
 const BACKTICK_COMMAND = /`[^`]*\b(?:curl|wget)\b[^`]*`/;
+const BACKTICK_LANGUAGE = /\.(?:rb|pl|pm)$/i;
 /** Lines before and after a match where the call that runs it may sit (a command built on one line, run on the next). */
 const EXEC_WINDOW_BEFORE = 2;
 const EXEC_WINDOW_AFTER = 3;
@@ -194,7 +195,7 @@ export function scanText(
         const textOnly =
           language !== 'shell' &&
           SHELL_DOWNLOAD_RULES.has(rule.ruleId) &&
-          !(language === 'hash' && BACKTICK_COMMAND.test(current)) &&
+          !(BACKTICK_LANGUAGE.test(relFile) && BACKTICK_COMMAND.test(current)) &&
           !lines.slice(Math.max(0, i - EXEC_WINDOW_BEFORE), i + EXEC_WINDOW_AFTER + 1).some((l) => EXEC_SINK.test(l));
         findings.push(
           finding(

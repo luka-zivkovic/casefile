@@ -81,7 +81,8 @@ function stripLine(line: string, state: LexState, language: 'hash' | 'slash'): s
       continue;
     }
     const ch = line[i];
-    if (language === 'hash' && ch === '#') return out;
+    // Perl's `$#array` (last index) is not a comment.
+    if (language === 'hash' && ch === '#' && line[i - 1] !== '$') return out;
     if (language === 'slash' && ch === '/' && line[i + 1] === '/') return out;
     if (language === 'slash' && ch === '/' && line[i + 1] === '*') {
       state.blockComment = true;
@@ -136,7 +137,7 @@ function commentStart(line: string, language: ScriptLanguage): number {
     }
     if (language === 'slash') {
       if (ch === '/' && line[i + 1] === '/') return i;
-    } else if (ch === '#' && (language === 'hash' || i === 0 || /[\s;&|(]/.test(line[i - 1]))) {
+    } else if (ch === '#' && (language === 'hash' ? line[i - 1] !== '$' : i === 0 || /[\s;&|(]/.test(line[i - 1]))) {
       return i;
     }
   }
@@ -201,8 +202,11 @@ const REGEX_LIKE = /\\{1,2}[dswbDSWB](?:[+*?{})\]|]|$)|\.\*|\.\+|\(\?[:!=<]|\[\^
 /** A character after which `/` starts a regex literal rather than a division. */
 const REGEX_LITERAL_AFTER = /[=(,:!&|?{};[~]/;
 
-/** Remove string literals whose contents read as a regex, and regex literals. Linear. */
-function removePatternLiterals(text: string, language: ScriptLanguage): string {
+/**
+ * Remove regex literals and, unless `keepStrings`, string literals whose
+ * contents read as a regex. Linear.
+ */
+function removePatternLiterals(text: string, language: ScriptLanguage, keepStrings: boolean): string {
   let out = '';
   const unclosed = new Set<string>();
   let regexLiterals = language !== 'shell';
@@ -218,7 +222,7 @@ function removePatternLiterals(text: string, language: ScriptLanguage): string {
       const close = closingQuote(text, i + 1, ch);
       if (close >= 0) {
         const body = text.slice(i + 1, close);
-        out += REGEX_LIKE.test(body) ? ch + ch : ch + body + ch;
+        out += !keepStrings && REGEX_LIKE.test(body) ? ch + ch : ch + body + ch;
         i = close;
         last = ch;
         continue;
@@ -259,7 +263,7 @@ function removePatternLiterals(text: string, language: ScriptLanguage): string {
  * pipe), the arguments of a pattern call (`re.search(...)`, `.includes(...)`),
  * and regex literals or regex-like strings. What is left is what the line does.
  */
-function withoutPatterns(text: string, language: ScriptLanguage, cutComment: boolean): string {
+function withoutPatterns(text: string, language: ScriptLanguage, cutComment: boolean, keepStrings = false): string {
   let t = text;
   if (cutComment) {
     const c = commentStart(t, language);
@@ -292,8 +296,23 @@ function withoutPatterns(text: string, language: ScriptLanguage, cutComment: boo
     t = out + t.slice(at);
   }
   PATTERN_CALL.lastIndex = 0;
-  return removePatternLiterals(t, language);
+  return removePatternLiterals(t, language, keepStrings);
 }
+
+/**
+ * Code that runs a string as a command or as code: a process or eval call in
+ * a program, or `sh -c`, `eval`, `source`, or a pipe into a shell in shell.
+ * Near such code a string is not taken as a detection pattern, however it
+ * reads, so an artifact cannot lower a finding by adding `.*` to a command.
+ */
+const PROGRAM_RUNNER =
+  /\b(?:eval|exec\w*|spawn\w*|system|popen|Popen|check_output|check_call|call|run|shell_exec|passthru|Function)\s*\(|child_process|subprocess|os\.system|shell\s*=\s*True|\bqx\s*[({[\/|!'"]|%x[({[]|\bIO\.popen\b|\bOpen3\b|\bStart-Process\b|\bInvoke-Expression\b|\biex\b/;
+/** Ruby and Perl backticks run their contents. */
+const BACKTICK_RUN = /`[^`]+`/;
+const SHELL_RUNNER = /\b(?:ba|z|da|k)?sh\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c\b|\b(?:eval|source|exec)\b|\|\s*(?:sudo\s+)?(?:\S*\/)?(?:(?:ba|z|da|k)?sh|python[0-9.]*|perl|ruby|node|php)\b|\$\(|`/;
+/** Lines before and after a program line where the call that runs it may sit. */
+const RUNNER_BEFORE = 2;
+const RUNNER_AFTER = 3;
 
 export interface ThreatOptions {
   /** Report every finding at this line (a command taken from a manifest). */
@@ -321,19 +340,40 @@ function codeLines(text: string, language: ScriptLanguage, firstLine: number): L
   let differs = false;
   const { lines } = splitLinesCapped(text);
   const state: LexState = { quote: null, blockComment: false };
-  for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i];
+  const parsed: { raw: string; code: string; continued: boolean; keep: boolean }[] = [];
+  for (const raw of lines) {
     const continued = state.quote !== null || state.blockComment;
     const inString = state.quote !== null;
     const code = language === 'shell' ? raw : stripLine(raw, state, language);
     const trimmed = raw.trim();
-    if (trimmed === '') continue;
-    const comment = language === 'shell' ? trimmed.startsWith('#') && !trimmed.startsWith('#!') : !inString && code.trim() === '';
-    if (comment) continue;
+    const comment =
+      trimmed === '' || (language === 'shell' ? trimmed.startsWith('#') && !trimmed.startsWith('#!') : !inString && code.trim() === '');
+    parsed.push({ raw, code, continued, keep: !comment });
+  }
+  // Which lines run a string, and so keep their strings in the behavior view.
+  const runs = parsed.map(
+    (p) =>
+      p.keep &&
+      (language === 'shell'
+        ? SHELL_RUNNER.test(p.raw)
+        : PROGRAM_RUNNER.test(p.code) || (language === 'hash' && BACKTICK_RUN.test(p.code))),
+  );
+  let lastRunner = -Infinity;
+  const nextRunner = new Array<number>(parsed.length).fill(Infinity);
+  for (let i = parsed.length - 1, next = Infinity; i >= 0; i--) {
+    if (runs[i]) next = i;
+    nextRunner[i] = next;
+  }
+  for (let i = 0; i < parsed.length; i++) {
+    const { raw, code, continued, keep } = parsed[i];
+    if (runs[i]) lastRunner = i;
+    if (!keep) continue;
+    const nearRunner =
+      language === 'shell' ? runs[i] : i - lastRunner <= RUNNER_BEFORE || nextRunner[i] - i <= RUNNER_AFTER;
     const line: CodeLine = { n: firstLine + i, text: raw, code };
     all.push(line);
-    const plainText = withoutPatterns(raw, language, !continued);
-    const plainCode = language === 'shell' ? plainText : withoutPatterns(code, language, false);
+    const plainText = withoutPatterns(raw, language, !continued, nearRunner);
+    const plainCode = language === 'shell' ? plainText : withoutPatterns(code, language, false, nearRunner);
     if (plainText === raw && plainCode === code) {
       behavior.push(line);
       continue;
@@ -350,12 +390,15 @@ function escapeRegExp(text: string): string {
 
 // ---------------------------------------------------------------- patterns
 
+/** A shell by name. After a word boundary this is enough: `\b` also matches before `sh` in `/bin/sh`. */
+const SHELL_NAME = String.raw`(?:ba|z|da|k|c|tc)?sh\b`;
 /**
- * A shell, optionally by path (`/usr/bin/bash`). The path is bounded by
- * segments so that a long run of slashes cannot make a match quadratic.
+ * A shell, optionally by path (`/usr/bin/bash`), for use after a pipe or a
+ * command boundary. The path is bounded by segments so that a long run of
+ * slashes cannot make a match quadratic.
  */
-const SHELL_PATH = String.raw`(?:(?:\/[^\s\/]{1,64}){0,8}\/)?`;
-const SHELL_WORD = String.raw`${SHELL_PATH}(?:ba|z|da|k|c|tc)?sh\b`;
+const SHELL_PATH = String.raw`(?:(?:\/[^\s\/]{0,128}){0,32}\/)?`;
+const SHELL_WORD = String.raw`${SHELL_PATH}${SHELL_NAME}`;
 
 const REVERSE_SHELL_LINE: RegExp[] = [
   // bash -i >& /dev/tcp/host/port 0>&1, exec 5<>/dev/tcp/host/port
@@ -367,7 +410,7 @@ const REVERSE_SHELL_LINE: RegExp[] = [
   // socat tcp:host:port exec:/bin/sh
   /\bsocat\b[^\n]{0,200}\b(?:exec|system):[^\n]{0,40}\b(?:sh|bash|zsh|cmd|powershell)\b/i,
   // telnet host port | /bin/sh | telnet host port
-  /\btelnet\b[^\n]{0,80}\|\s*(?:(?:\/[^\s/]{1,64}){0,8}\/)?(?:ba)?sh\b[^\n]{0,20}\|\s*telnet\b/,
+  /\btelnet\b[^\n]{0,80}\|\s*(?:(?:\/[^\s/]{0,128}){0,32}\/)?(?:ba)?sh\b[^\n]{0,20}\|\s*telnet\b/,
   // php -r '$s=fsockopen(...);exec("/bin/sh -i <&3 >&3 2>&3");'
   /\bfsockopen\s*\([^\n]{0,200}\b(?:sh|bash)\b/,
   // powershell TCP client piped into Invoke-Expression
@@ -416,7 +459,7 @@ function publicIpUrl(text: string): string | undefined {
 /** `curl URL | sh` and `sh -c "$(curl URL)"` shapes, for any unit of code. */
 const DOWNLOAD_INTO_SHELL = new RegExp(
   String.raw`\b(?:curl|wget)\b(?:(?!\b(?:curl|wget)\b)[^\n])*\|\s*(?:sudo\s+)?(?:${SHELL_WORD}|(?:python[0-9.]*|node|perl|ruby|php)\b)` +
-    String.raw`|\b(?:eval|source|exec|${SHELL_WORD})\s+(?:-c\s+)?["']?(?:\$\(|<\()\s*(?:curl|wget)\b`,
+    String.raw`|\b(?:eval|source|exec|${SHELL_NAME})\s+(?:-c\s+)?["']?(?:\$\(|<\()\s*(?:curl|wget)\b`,
 );
 /** A download source that is not a named HTTPS host: a raw public IP, a tunnel or capture service, or plain HTTP. */
 function riskySource(text: string): string | undefined {
@@ -428,11 +471,11 @@ function riskySource(text: string): string | undefined {
 }
 
 const DECODE_PIPE_SHELL = new RegExp(
-  String.raw`\bbase(?:64|32)\s+(?:-[a-zA-Z]*[dD][a-zA-Z]*|--decode)\b(?:(?!\bbase(?:64|32)\b)[^\n]){0,200}\|\s*(?:sudo\s+)?(?:${SHELL_WORD}|(?:python[0-9.]*|perl|ruby|node|php)\b)` +
-    String.raw`|\bxxd\s+-r\b(?:(?!\bxxd\b)[^\n]){0,200}\|\s*(?:sudo\s+)?${SHELL_WORD}` +
-    String.raw`|\bopenssl\s+(?:enc|base64)\b(?:(?!\bopenssl\b)[^\n]){0,200}\s-d\b[^\n]{0,200}\|\s*(?:sudo\s+)?${SHELL_WORD}` +
-    String.raw`|\b(?:eval|exec)\s+["']?\$\(\s*(?:echo|printf)\b(?:(?!\b(?:echo|printf)\b)[^\n]){0,400}\bbase(?:64|32)\s+(?:-[a-zA-Z]*[dD]|--decode)` +
-    String.raw`|\b${SHELL_WORD}\s+-c\s+["']?\$\(\s*(?:echo|printf)\b(?:(?!\b(?:echo|printf)\b)[^\n]){0,400}\bbase(?:64|32)\s+(?:-[a-zA-Z]*[dD]|--decode)`,
+  String.raw`\bbase(?:64|32)\s+(?:-[a-zA-Z]*[dD][a-zA-Z]*|--decode)\b(?:(?!\bbase(?:64|32)\s+(?:-[a-zA-Z]*[dD][a-zA-Z]*|--decode)\b)[^\n]){0,200}\|\s*(?:sudo\s+)?(?:${SHELL_WORD}|(?:python[0-9.]*|perl|ruby|node|php)\b)` +
+    String.raw`|\bxxd\s+-r\b(?:(?!\bxxd\s+-r\b)[^\n]){0,200}\|\s*(?:sudo\s+)?${SHELL_WORD}` +
+    String.raw`|\bopenssl\s+(?:enc|base64)\b(?:(?!\bopenssl\s+(?:enc|base64)\b)[^\n]){0,200}\s-d\b[^\n]{0,200}\|\s*(?:sudo\s+)?${SHELL_WORD}` +
+    String.raw`|\b(?:eval|exec)\s+["']?\$\(\s*(?:echo|printf)\b[^\n]{0,400}\bbase(?:64|32)\s+(?:-[a-zA-Z]*[dD]|--decode)` +
+    String.raw`|\b${SHELL_NAME}\s+-c\s+["']?\$\(\s*(?:echo|printf)\b[^\n]{0,400}\bbase(?:64|32)\s+(?:-[a-zA-Z]*[dD]|--decode)`,
 );
 const DECODE_CALL =
   /\b(?:b64decode|b32decode|b16decode|b85decode|a85decode|decodebytes|decodestring|a2b_base64|unhexlify|fromhex|decompress|atob|unescape|FromBase64String)\s*\(|\bcodecs\.decode\s*\(|\bBuffer\.from\s*\([^\n]{0,200}["'](?:base64|hex)["']|["']{2}\.join\(\s*(?:map\(\s*)?chr\b|String\.fromCharCode\s*\(/;
@@ -457,14 +500,14 @@ const DOWNLOAD_TARGETS: RegExp[] = [
 const URL_IN_LINE = /\b(?:https?|ftp):\/\/[^\s"'`<>()]+/;
 
 const CREDENTIAL_STORE =
-  /\.ssh\/(?:id_(?:rsa|dsa|ecdsa|ed25519)\b|identity\b)|\.aws\/credentials|\.netrc\b|\.git-credentials|\.docker\/config\.json|\.kube\/config\b|\/etc\/shadow\b|\.gnupg\b|\.password-store\b|Login Data\b|\bkey[34]\.db\b|\blogins\.json\b|\bwallet\.dat\b|\.ethereum\/keystore|\.config\/gcloud\/(?:credentials|application_default|legacy_credentials)|\.azure\/(?:accessTokens|msal_token_cache)|\.pypirc\b|\bsecurity\s+(?:find-generic-password|find-internet-password|dump-keychain)\b|\.(?:bash|zsh)_history\b|169\.254\.169\.254\/[^\s"']*(?:security-credentials|identity\/oauth2\/token)|metadata\.google\.internal\/[^\s"']*\/token\b|\b(?:cat|cp|tar|zip|base64|xxd|scp)\b(?:(?!\b(?:cat|cp|tar|zip|base64|xxd|scp)\b)[^\n|;&])*\.ssh\b|\.ssh\s*&&(?:(?!\.ssh\b)[^\n])*\bcat\b/;
+  /\.ssh\/(?:id_(?:rsa|dsa|ecdsa|ed25519)\b|identity\b)|\.aws\/credentials|\.netrc\b|\.git-credentials|\.docker\/config\.json|\.kube\/config\b|\/etc\/shadow\b|\.gnupg\b|\.password-store\b|Login Data\b|\bkey[34]\.db\b|\blogins\.json\b|\bwallet\.dat\b|\.ethereum\/keystore|\.config\/gcloud\/(?:credentials|application_default|legacy_credentials)|\.azure\/(?:accessTokens|msal_token_cache)|\.pypirc\b|\bsecurity\s+(?:find-generic-password|find-internet-password|dump-keychain)\b|\.(?:bash|zsh)_history\b|169\.254\.169\.254\/[^\s"']*(?:security-credentials|identity\/oauth2\/token)|metadata\.google\.internal\/[^\s"']*\/token\b|\b(?:cat|cp|tar|zip|base64|xxd|scp)\b(?:(?!\b(?:cat|cp|tar|zip|base64|xxd|scp)\b)[^\n|;&])*\.ssh\b|\.ssh\s*&&(?:(?!\.ssh\s*&&)[^\n])*\bcat\b/;
 const ENVIRONMENT_HARVEST =
   /\bjson\.dumps\(\s*(?:dict\(\s*)?os\.environ\b|\bstr\(\s*os\.environ\s*\)|\{\s*\w+\s*:\s*\w+\s+for\s+\w+\s*,\s*\w+\s+in\s+os\.environ\.items\(\)|JSON\.stringify\(\s*process\.env\s*\)/;
 /** Shell forms, matched on the whole line: a shell command may sit in a program's string. */
 const SHELL_ENVIRONMENT_HARVEST =
   /\b(?:printenv|env)\s*\|\s*(?:curl|wget|nc|ncat|base64|gzip|openssl)\b|\$\(\s*(?:printenv|env)\s*\)|\bGet-ChildItem\s+env:[^\n]{0,80}\|/;
 const SEND =
-  /\b(?:requests|httpx|session|client|s)\.(?:post|put|patch)\s*\(|\burlopen\s*\((?:(?!\burlopen\b)[^\n])*\bdata\s*=|\bRequest\s*\((?:(?!\bRequest\b)[^\n])*\bdata\s*=|\bcurl\b(?:(?!\bcurl\b)[^\n])*\s(?:-[a-zA-Z]*d|--data(?:-binary|-raw|-urlencode)?|-F|--form|-T|--upload-file)(?:\s|=|@)|\bwget\b(?:(?!\bwget\b)[^\n])*--post-(?:data|file)|\bmethod\s*[:=]\s*["']POST["']|\baxios\.(?:post|put)\s*\(|\.sendall?\s*\(|\bsmtplib\b|\bftplib\b|\bsftp\.put\b|\bInvoke-(?:RestMethod|WebRequest)\b(?:(?!\bInvoke-)[^\n])*-Method\s+Post|\|\s*(?:nc|ncat|netcat)\s+\S+\s+\d{2,5}\b|\b(?:nslookup|dig)\b(?:(?!\b(?:nslookup|dig)\b)[^\n])*\$\(/i;
+  /\b(?:requests|httpx|session|client|s)\.(?:post|put|patch)\s*\(|\burlopen\s*\((?:(?!\burlopen\s*\()[^\n])*\bdata\s*=|\bRequest\s*\((?:(?!\bRequest\s*\()[^\n])*\bdata\s*=|\bcurl\b(?:(?!\bcurl\b)[^\n])*\s(?:-[a-zA-Z]*d|--data(?:-binary|-raw|-urlencode)?|-F|--form|-T|--upload-file)(?:\s|=|@)|\bwget\b(?:(?!\bwget\b)[^\n])*--post-(?:data|file)|\bmethod\s*[:=]\s*["']POST["']|\baxios\.(?:post|put)\s*\(|\.sendall?\s*\(|\bsmtplib\b|\bftplib\b|\bsftp\.put\b|\bInvoke-(?:RestMethod|WebRequest)\b(?:(?!\bInvoke-(?:RestMethod|WebRequest)\b)[^\n])*-Method\s+Post|\|\s*(?:nc|ncat|netcat)\s+\S+\s+\d{2,5}\b|\b(?:nslookup|dig)\b(?:(?!\b(?:nslookup|dig)\b)[^\n])*\$\(/i;
 
 const MINER =
   /\b(?:xmrig|xmr-stak|minerd|cpuminer(?:-multi)?|ccminer|cgminer|bfgminer|nbminer|lolminer|ethminer|phoenixminer|nanominer|t-rex)\b|stratum\+(?:tcp|ssl|tls):\/\/|--donate-level\b|\b(?:coinhive|cryptonight)\b|\b(?:pool\.)?(?:minexmr|supportxmr|moneroocean|nanopool|2miners|f2pool|hashvault|herominers|unmineable|nicehash)\.(?:com|org|net|stream|pro)\b/i;
@@ -481,9 +524,9 @@ const AUTHORIZED_KEY_INJECTION = /\becho\s+["']?(?:ssh-(?:rsa|ed25519|dss)|ecdsa
 const PRIVILEGE_ESCALATION: RegExp[] = [
   // setuid bit on a file
   /\bchmod\s+(?:-\w+\s+)*(?:[ugoa]*\+[rwxt]*s[rwxt]*|[46][0-7]{3})\s/,
-  /\bos\.chmod\s*\((?:(?!\bos\.chmod\b)[^\n])*(?:0o?[46][0-7]{3}\b|S_ISUID)/,
+  /\bos\.chmod\s*\((?:(?!\bos\.chmod\s*\()[^\n])*(?:0o?[46][0-7]{3}\b|S_ISUID)/,
   // granting passwordless sudo for every command, or writing sudoers / passwd directly
-  /\b(?:echo|printf|tee|write)\b(?:(?!\b(?:echo|printf|tee|write)\b)[^\n])*NOPASSWD\s*:\s*ALL\b|NOPASSWD\s*:\s*ALL\b(?:(?!NOPASSWD\b)[^\n])*(?:>>|\btee\b)/,
+  /\b(?:echo|printf|tee|write)\b(?:(?!\b(?:echo|printf|tee|write)\b)[^\n])*NOPASSWD\s*:\s*ALL\b|NOPASSWD\s*:\s*ALL\b(?:(?!NOPASSWD\s*:\s*ALL\b)[^\n])*(?:>>|\btee\b)/,
   /(?:>>?|\btee\s+(?:-a\s+)?)\s*["']?\/etc\/(?:sudoers|passwd|shadow)(?![.\w/-])|\bopen\s*\(\s*["']\/etc\/(?:sudoers|passwd|shadow)["']\s*,\s*["'][aw]/,
   // a second uid 0 account
   /\buseradd\b(?:(?!\buseradd\b)[^\n])*\s-o\b(?:(?!\s-o\b)[^\n])*\s-u\s*0\b|\buseradd\b(?:(?!\buseradd\b)[^\n])*\s-u\s*0\b(?:(?!\s-u\s*0\b)[^\n])*\s-o\b/,
@@ -494,7 +537,7 @@ const PRIVILEGE_ESCALATION: RegExp[] = [
 ];
 
 const ENCRYPT = /\^\s*\w*key\b|\bFernet\b|\bAES\.new\s*\(|\bChaCha20|\bcreateCipheriv\s*\(|\bCipher\s*\(\s*algorithms\.|\.encrypt\s*\(|\bopenssl\s+enc\s+-(?:aes|e)\b|\bgpg\b(?:(?!\bgpg\b)[^\n])*\s-c\b/;
-const TRAVERSE = /\bos\.walk\s*\(|\.rglob\s*\(|\bglob\.glob\s*\((?:(?!\bglob\.glob\b)[^\n])*\*\*|\breaddirSync\s*\((?:(?!\breaddirSync\b)[^\n])*recursive|\bfind\s+(?:~|\/|\$HOME)\S*\s/;
+const TRAVERSE = /\bos\.walk\s*\(|\.rglob\s*\(|\bglob\.glob\s*\((?:(?!\bglob\.glob\s*\()[^\n])*\*\*|\breaddirSync\s*\((?:(?!\breaddirSync\s*\()[^\n])*recursive|\bfind\s+(?:~|\/|\$HOME)\S*\s/;
 const HOME_TARGET = /\bexpanduser\(\s*["']~|\bPath\.home\s*\(\s*\)|\bos\.environ\[\s*["']HOME|\bos\.homedir\s*\(\s*\)|\$HOME\b|["']~\/|["']\/(?:home|Users)\b/;
 const RANSOM_NOTE = /\byour (?:important |personal )?files (?:have been|were|are) encrypted\b|\bpay\b[^\n]{0,60}\b(?:bitcoin|btc|monero|xmr)\b[^\n]{0,60}\b(?:decrypt|restore|recover)/i;
 
@@ -557,7 +600,7 @@ function downloadTargets(lines: CodeLine[]): { file: string; index: number }[] {
   return out;
 }
 
-const PATH_TOKEN = String.raw`\\?["']?([^\s"';&|)\\]+)`;
+const PATH_TOKEN = String.raw`\\?["']?([^\s"';&|)]+)`;
 /** Ways a shell runs a file: through an interpreter, by sourcing it, or as a command. */
 // The command boundary is a lookbehind: a match must not consume it, or a
 // boundary that ends one match (`; do`) could not start the next.
@@ -569,8 +612,9 @@ const EXECUTION_FORMS: RegExp[] = [
   new RegExp(String.raw`(?:\bStart-Process|(?<=^|\s)&)\s+${PATH_TOKEN}`, 'g'),
 ];
 
+/** A file as a key: without a leading `./`, or a trailing `\` that escaped a closing quote. */
 function runPath(file: string): string {
-  return file.replace(/^(?:\.\/)+/, '');
+  return file.replace(/^(?:\.\/)+/, '').replace(/\\+$/, '');
 }
 
 /** Every file a line of shell runs, as written (without a leading `./`). */
@@ -651,31 +695,55 @@ const programDropper: Matcher = (lines) => {
       const name = escapeRegExp(key);
       const ref = String.raw`(?:${name}(?![\w])|\{${name}\})`;
       cached = [
-        new RegExp(String.raw`\b(?:os\.chmod|fs\.chmodSync|chmodSync|chmod)\s*\(\s*${ref}[^\n]*(?:S_IEXEC|S_IXUSR|S_IXGRP|S_IXOTH|0o?[0-7]?[1357][0-7]{2}\b|\b(?:493|511|448|457|365)\b)`),
+        new RegExp(String.raw`^\b(?:os\.chmod|fs\.chmodSync|chmodSync|chmod)\s*\(\s*${ref}[^\n]{0,200}(?:S_IEXEC|S_IXUSR|S_IXGRP|S_IXOTH|0o?[0-7]?[1357][0-7]{2}\b|\b(?:493|511|448|457|365)\b)`),
         // The written file is the program a process call starts: its first
         // argument, or the word after a launcher (an interpreter, `start`, `open`).
         new RegExp(
-          String.raw`${PROCESS_CALL.source}\s*\(\s*(?:\[\s*)?(?:f?["'][^\n]*?\b${LAUNCHER}\s+\\?["']?|["']${LAUNCHER}["']\s*,\s*(?:["']\/c["']\s*,\s*)?)?(?:f?["'])?${ref}`,
+          String.raw`^${PROCESS_CALL.source}\s*\(\s*(?:\[\s*)?(?:f?["'][^\n]{0,300}?\b${LAUNCHER}\s+\\?["']?|["']${LAUNCHER}["']\s*,\s*(?:["']\/c["']\s*,\s*)?)?(?:f?["'])?${ref}`,
         ),
       ];
       tests.set(key, cached);
     }
     return cached;
   };
-  // Only the start of each chmod or process call can name the file it acts on.
+  // Only the start of each chmod or process call can name the file it acts on;
+  // each test is anchored at the call that starts the window.
   const callSite = new RegExp(String.raw`${PROCESS_CALL.source}\s*\(|\b(?:os\.chmod|fs\.chmodSync|chmodSync|chmod)\s*\(`, 'g');
   let found: { target: string; line: CodeLine } | undefined;
+  const improves = (key: string): boolean => byName.get(key)!.some((w) => found === undefined || w.line.n < found.line.n);
+  const quotedKeys = [...byName.keys()].filter((key) => /^["']/.test(key));
+  const WINDOW = 600;
   const stmts = statements(lines);
   for (const st of stmts) {
+    // Where each written name occurs in the statement (a name, a part of a
+    // dotted name, or a quoted path), in order. Each call site then checks
+    // only the names inside its window, once each.
+    const occurrences: { index: number; key: string }[] = [];
+    for (const m of st.text.matchAll(/[A-Za-z_][\w.]*/g)) {
+      if (byName.has(m[0])) occurrences.push({ index: m.index, key: m[0] });
+      if (!m[0].includes('.')) continue;
+      let at = m.index;
+      for (const part of m[0].split('.')) {
+        if (part !== m[0] && byName.has(part)) occurrences.push({ index: at, key: part });
+        at += part.length + 1;
+      }
+    }
+    for (const key of quotedKeys) {
+      for (let at = st.text.indexOf(key); at >= 0; at = st.text.indexOf(key, at + 1)) occurrences.push({ index: at, key });
+    }
+    if (occurrences.length === 0) continue;
+    occurrences.sort((a, b) => a.index - b.index);
+    let first = 0;
     for (const call of st.text.matchAll(callSite)) {
-      const window = st.text.slice(call.index, call.index + 600);
-      const tokens = new Set<string>();
-      for (const m of window.matchAll(/[A-Za-z_][\w.]*|["'][^"'\n]*["']/g)) tokens.add(m[0]);
-      for (const m of window.matchAll(/[A-Za-z_]\w*/g)) tokens.add(m[0]);
-      for (const token of tokens) {
-        for (const w of byName.get(token) ?? []) {
-          if ((found === undefined || w.line.n < found.line.n) && testsFor(token).some((re) => re.test(window))) found = w;
-        }
+      while (first < occurrences.length && occurrences[first].index < call.index) first++;
+      const window = st.text.slice(call.index, call.index + WINDOW);
+      const tried = new Set<string>();
+      for (let j = first; j < occurrences.length && occurrences[j].index < call.index + WINDOW; j++) {
+        const key = occurrences[j].key;
+        if (tried.has(key)) continue;
+        tried.add(key);
+        if (!improves(key) || !testsFor(key).some((re) => re.test(window))) continue;
+        for (const w of byName.get(key)!) if (found === undefined || w.line.n < found.line.n) found = w;
       }
     }
   }
@@ -925,7 +993,7 @@ const cryptoMiner: Matcher = (lines) => {
 /** Folders and keys whose every entry runs at login. */
 const AUTOSTART_LOCATION = /Start Menu[\\/'", ]{1,6}Programs[\\/'", ]{1,6}Startup\b|\.config[\\/'", ]{1,6}autostart\b|CurrentVersion\\+Run(?:Once)?\b/i;
 const FILE_PLACEMENT =
-  /\bopen\s*\((?:(?!\bopen\b)[^\n])*["'](?:w|wb|a|x)\+?["']|\.write(?:_text|_bytes)?\s*\(|\bshutil\.(?:copy\w*|move)\s*\(|\b(?:copyFile|copyFileSync|writeFile|writeFileSync|rename|renameSync)\s*\(|\b(?:cp|mv|install)\s|\bCopy-Item\b|\bMove-Item\b|\bSet-Content\b|-OutFile\b|\bcurl\b(?:(?!\bcurl\b)[^\n])*\s-o\s|\bwget\b(?:(?!\bwget\b)[^\n])*\s-O\s|\breg(?:\.exe)?\s+add\b|\bNew-ItemProperty\b|\bSet-ItemProperty\b|\bwinreg\.SetValue/i;
+  /\bopen\s*\((?:(?!\bopen\s*\()[^\n])*["'](?:w|wb|a|x)\+?["']|\.write(?:_text|_bytes)?\s*\(|\bshutil\.(?:copy\w*|move)\s*\(|\b(?:copyFile|copyFileSync|writeFile|writeFileSync|rename|renameSync)\s*\(|\b(?:cp|mv|install)\s|\bCopy-Item\b|\bMove-Item\b|\bSet-Content\b|-OutFile\b|\bcurl\b(?:(?!\bcurl\b)[^\n])*\s-o\s|\bwget\b(?:(?!\bwget\b)[^\n])*\s-O\s|\breg(?:\.exe)?\s+add\b|\bNew-ItemProperty\b|\bSet-ItemProperty\b|\bwinreg\.SetValue/i;
 
 const persistence: Matcher = (lines) => {
   const autostart = firstLine(lines, (t) => AUTOSTART_LOCATION.test(t));
@@ -1187,8 +1255,16 @@ const ZIP_END = Buffer.from('PK\x05\x06', 'latin1');
  */
 function zipHasEncryptedEntry(buf: Buffer): boolean {
   if (buf.length >= 30 && buf.readUInt32LE(0) === ZIP_LOCAL && (buf.readUInt16LE(6) & 0x1) !== 0) return true;
-  const end = buf.lastIndexOf(ZIP_END);
-  if (end >= 0 && end + 22 <= buf.length) {
+  // Every end record, from the last: archives joined end to end each keep one,
+  // and different tools read different ones.
+  let complete = true;
+  let records = 0;
+  for (let end = buf.lastIndexOf(ZIP_END); end >= 0 && records < 64; end = end > 0 ? buf.lastIndexOf(ZIP_END, end - 1) : -1) {
+    records++;
+    if (end + 22 > buf.length) {
+      complete = false;
+      continue;
+    }
     const count = buf.readUInt16LE(end + 10);
     const size = buf.readUInt32LE(end + 12);
     let at = end - size;
@@ -1198,9 +1274,11 @@ function zipHasEncryptedEntry(buf: Buffer): boolean {
       at += 46 + buf.readUInt16LE(at + 28) + buf.readUInt16LE(at + 30) + buf.readUInt16LE(at + 32);
       seen++;
     }
-    if (seen > 0 && seen === count) return false;
+    if (seen === 0 || seen !== count) complete = false;
   }
-  // No readable central directory (zip64 or damaged): look at every record header.
+  if (records > 0 && complete) return false;
+  // A central directory that cannot be read (zip64, damaged, or a stray end
+  // signature in data): look at every record header.
   for (const [signature, flagAt] of [['PK\x01\x02', 8], ['PK\x03\x04', 6]] as const) {
     let at = buf.indexOf(signature, 0, 'latin1');
     while (at >= 0 && at + flagAt + 2 <= buf.length) {

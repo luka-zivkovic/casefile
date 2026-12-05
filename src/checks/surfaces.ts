@@ -121,10 +121,16 @@ function isVendored(rel: string): boolean {
   return segments(rel).some((s) => VENDORED_DIRS.has(s));
 }
 
-function pathList(value: unknown): string[] {
-  if (typeof value === 'string') return [value];
-  if (Array.isArray(value)) return value.filter((v): v is string => typeof v === 'string');
-  return [];
+/** The string paths of a component field, each once (by where it resolves when `baseDir` is given). */
+function pathList(value: unknown, baseDir?: string): string[] {
+  const list = typeof value === 'string' ? [value] : Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
+  const seen = new Set<string>();
+  return list.filter((p) => {
+    const key = baseDir === undefined ? p : path.resolve(baseDir, p);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 interface HookAction {
@@ -456,10 +462,11 @@ class SurfaceScan {
     this.fetches(command, rel, context, line);
   }
 
-  private hooks(value: unknown, rel: string, text: string, origin: string): void {
+  /** `fallbackLine` locates a value that is not written literally (a YAML escape or block scalar). */
+  private hooks(value: unknown, rel: string, text: string, origin: string, fallbackLine?: number): void {
     for (const action of hookActions(value)) {
       if (action.command !== undefined) {
-        const line = this.locate(text).json(action.command);
+        const line = this.locate(text).json(action.command) ?? fallbackLine;
         this.findings.push(
           finding(
             'capability/hook-shell-command',
@@ -478,7 +485,7 @@ class SurfaceScan {
             'warning',
             `${action.event} hook (${origin}) sends event data to ${host}${plaintext ? ' over unencrypted HTTP' : ''}`,
             rel,
-            this.locate(text).json(action.url),
+            this.locate(text).json(action.url) ?? fallbackLine,
           ),
         );
       }
@@ -497,14 +504,14 @@ class SurfaceScan {
     this.hooks(doc.value, rel, doc.text, origin);
   }
 
-  private servers(value: unknown, kind: ServerKind, rel: string, text: string): void {
+  private servers(value: unknown, kind: ServerKind, rel: string, text: string, fallbackLine?: number): void {
     const label = kind === 'mcp' ? 'MCP server' : 'LSP server';
     for (const [name, cfg] of Object.entries(serversIn(value, kind))) {
       if (!isRecord(cfg)) continue;
       if (typeof cfg['command'] === 'string') {
         const args = Array.isArray(cfg['args']) ? cfg['args'].filter((a): a is string => typeof a === 'string') : [];
         const argv = [cfg['command'], ...args];
-        const line = this.locate(text).json(cfg['command']);
+        const line = this.locate(text).json(cfg['command']) ?? fallbackLine;
         const shown = argv.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(' ');
         this.findings.push(
           finding(
@@ -525,7 +532,7 @@ class SurfaceScan {
             'warning',
             `${label} "${name}" connects to ${host}${plaintext ? ' over unencrypted HTTP' : ''}`,
             rel,
-            this.locate(text).json(cfg['url']),
+            this.locate(text).json(cfg['url']) ?? fallbackLine,
           ),
         );
       }
@@ -601,13 +608,13 @@ class SurfaceScan {
     const hooks = value['hooks'];
     if (isRecord(hooks)) this.hooks(hooks, rel, text, `${origin} hooks`);
     else if (baseDir !== undefined) {
-      for (const p of pathList(hooks)) for (const target of this.component(baseDir, p, rel, 'hooks')) this.hookFile(target, `${origin} hooks`);
+      for (const p of pathList(hooks, baseDir)) for (const target of this.component(baseDir, p, rel, 'hooks')) this.hookFile(target, `${origin} hooks`);
     }
     for (const kind of ['mcp', 'lsp'] as const) {
       const declared = value[kind === 'mcp' ? 'mcpServers' : 'lspServers'];
       if (isRecord(declared)) this.servers({ [kind === 'mcp' ? 'mcpServers' : 'lspServers']: declared }, kind, rel, text);
       else if (baseDir !== undefined) {
-        for (const p of pathList(declared)) {
+        for (const p of pathList(declared, baseDir)) {
           for (const target of this.component(baseDir, p, rel, kind === 'mcp' ? 'mcpServers' : 'lspServers')) {
             this.serverFile(target, kind);
           }
@@ -615,13 +622,13 @@ class SurfaceScan {
       }
     }
     if (baseDir !== undefined) {
-      for (const p of pathList(value['skills'])) {
+      for (const p of pathList(value['skills'], baseDir)) {
         for (const target of this.component(baseDir, p, rel, 'skills', true)) {
           if (path.posix.basename(target) === 'SKILL.md') this.markdown.set(target, 'skill');
         }
       }
       for (const [key, kind] of [['commands', 'command'], ['agents', 'agent']] as const) {
-        for (const p of pathList(value[key])) {
+        for (const p of pathList(value[key], baseDir)) {
           for (const target of this.component(baseDir, p, rel, key, true)) {
             if (target.endsWith('.md') && !this.markdown.has(target)) this.markdown.set(target, kind);
           }
@@ -768,7 +775,8 @@ class SurfaceScan {
 
   /** Hooks, MCP servers, and permission modes declared in a skill's, command's, or agent's frontmatter. */
   private frontmatterSurfaces(text: string, rel: string, kind: 'command' | 'agent' | 'skill'): void {
-    for (const key of ['hooks', 'mcpServers'] as const) {
+    const keys = kind === 'agent' ? (['hooks', 'mcpServers', 'permissionMode'] as const) : (['hooks', 'mcpServers'] as const);
+    for (const key of keys) {
       const declared = frontmatterValue(text, key);
       if (declared === undefined) continue;
       if ('unreadable' in declared) {
@@ -783,33 +791,27 @@ class SurfaceScan {
         );
         continue;
       }
-      if (key === 'hooks') {
-        this.hooks(declared.value, rel, text, `${kind} frontmatter`);
+      if (key === 'permissionMode') {
+        if (declared.value === 'bypassPermissions') {
+          this.findings.push(
+            finding(
+              'capability/settings-permission-bypass',
+              'warning',
+              'agent sets permissionMode to bypassPermissions, so its tools run without permission prompts',
+              rel,
+              declared.line,
+            ),
+          );
+        }
+      } else if (key === 'hooks') {
+        this.hooks(declared.value, rel, text, `${kind} frontmatter`, declared.line);
       } else {
         // A list names servers configured elsewhere, or holds inline `{name: config}` maps.
         const servers: Record<string, unknown> = {};
         const items = Array.isArray(declared.value) ? declared.value : [declared.value];
         for (const item of items) if (isRecord(item)) Object.assign(servers, item);
-        this.servers({ mcpServers: servers }, 'mcp', rel, text);
+        this.servers({ mcpServers: servers }, 'mcp', rel, text, declared.line);
       }
-    }
-    if (kind !== 'agent') return;
-    let mode: string | undefined;
-    try {
-      mode = parseFrontmatter(text).frontmatter['permissionMode'];
-    } catch {
-      return;
-    }
-    if (mode === 'bypassPermissions') {
-      this.findings.push(
-        finding(
-          'capability/settings-permission-bypass',
-          'warning',
-          'agent sets permissionMode to bypassPermissions, so its tools run without permission prompts',
-          rel,
-          this.locate(text).pattern(/^permissionMode\s*:/gm),
-        ),
-      );
     }
   }
 
