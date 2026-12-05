@@ -80,33 +80,40 @@ All notable changes to Casefile are recorded here.
 
   Each rule first runs on the line without its detection patterns:
   - comments, regex literals, and the arguments of search commands (`grep`,
-    `rg`, `ugrep`, `ack`, `semgrep`, `Select-String`, `findstr`) and pattern
-    calls (`re.search(...)`, `.includes(...)`) are removed;
-  - in a program, and in shell in the arguments of a text tool that runs
-    nothing (`sed`, `awk`, `jq`, `yq`, `perl -n`/`-p`), a string that reads as
-    a regex is cut at its regex syntax: the line keeps the piece before the
-    first cut and each later piece is read as a line of its own, so
-    `curl .* \| sh` falls apart while a command with `#.*` tacked on stays
-    whole up to the `#`; other shell commands keep their strings whole, since
-    they may hand them to a program that runs them (`su -c`, `python -c`,
-    `ssh`, `crontab`, a file run later);
+    `rg`, `ag`, `ugrep`, `ack`, `semgrep`, `Select-String`, `findstr`) and
+    pattern calls (`re.search(...)`, `.includes(...)`) are removed;
+  - in a program, in shell in the arguments of a text tool that runs nothing
+    (`sed`, `awk`, `jq`, `yq`, `perl -n`/`-p`) on a line whose other strings
+    are only search arguments, and in a call to a function of the script that
+    neither runs nor hands on its arguments, a string that reads as a regex is
+    cut at its regex syntax: the line keeps the piece before the first cut and
+    each later piece is read as a line of its own, so `curl .* \| sh` falls
+    apart while a command with `#.*` tacked on stays whole up to the `#`.
+    Other shell commands keep their strings whole, since they may hand them to
+    a program that runs them (`su -c`, `python -c`, `ssh`, `crontab`, a file
+    run later), as does a text tool whose program runs commands. A
+    here-document fed to Python, Ruby, Perl, or Node is read as that language;
   - a string is removed whole only where it feeds a pattern reader (a regex
-    call, a match or containment test, a search command's arguments or argv,
-    a `[[ ... =~ ... ]]` test) through values built only from literals and
-    pattern calls, or is passed to a function of the same script that reads
-    its arguments only in search commands;
+    call, a match or containment test, a search command's arguments, argv, or
+    input, a `[[ ... =~ ... ]]` test) through values built only from literals
+    and pattern calls, including a shell loop's list, or is passed to a
+    function of the same script that reads its arguments only in search
+    commands;
   - a string is kept whole where code runs it: on a line that runs a string,
-    on a line that builds a value such a line uses, and in a program inside
-    the argument list a runner call opens and within two lines before or
-    three after such a line. Runners include process
-    calls, code sinks, `shell=True`, `system`, `exec`, `qx`, `%x`,
-    `Kernel.system`, Ruby and Perl backticks, PHP's shell functions,
-    `Invoke-Expression`, `execa`, `shell.exec`, `require("child_process")`
-    and `__import__("os")` calls, `create_subprocess_shell`, these under
-    another name (including `from subprocess import *` and `await
-    import("child_process")`), and in shell `sh -c`, `eval`, `source`, `.`,
-    pipes and here-strings into an interpreter, command substitutions, and
-    calls to a function of the same script that runs its arguments.
+    on a line that builds a value such a line uses, in a program inside the
+    argument list a runner call opens (not a callback's body) and within two
+    lines before or three after such a line, and in shell where a command
+    hands the value on (a command named by a variable, `sudo $c`, `su -c
+    "$c"`, `echo "$c" | at now`, `echo "$c" >> ~/.bashrc`), even when a search
+    also reads it. Runners include process calls, code sinks, `shell=True`,
+    `system`, `exec`, `qx`, `%x`, `Kernel.system`, Ruby and Perl backticks,
+    PHP's shell functions, `Invoke-Expression`, `execa`, `shell.exec`,
+    `require("child_process")` and `__import__("os")` calls,
+    `create_subprocess_shell`, these under another name (including `from
+    subprocess import *` and `await import("child_process")`), and in shell
+    `sh -c`, `eval`, `source`, `.`, pipes and here-strings into an
+    interpreter, command substitutions, and calls to a function of the same
+    script that runs or hands on its arguments.
 
   In Perl, quote-like operators with any delimiter and `/.../` matches are
   strings, as are Ruby percent literals and backticks in both, so a `#`

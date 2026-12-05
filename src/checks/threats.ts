@@ -309,7 +309,7 @@ function closingParen(text: string, from: number): number {
 }
 
 /** Commands that search for text: their arguments are patterns, not behavior. */
-const SEARCH_COMMAND = /\b(?:[efz]|rip|u|pcre)?grep\b|\brg\s+-|\back\b|\bsemgrep\b|\bSelect-String\b|\bfindstr\b/g;
+const SEARCH_COMMAND = /\b(?:[efz]|rip|u|pcre)?grep\b|\b(?:rg|ag)\s+[-"'$]|\back\b|\bsemgrep\b|\bSelect-String\b|\bfindstr\b/g;
 /** A search tool named as a process's program: `["grep", ...]`, `spawn("rg", ...)`. */
 const SEARCH_TOOL = String.raw`(?:[efz]|rip|u|pcre)?grep|rg|ack|ag|semgrep|findstr`;
 /** Calls whose arguments are patterns or text to compare against. */
@@ -618,31 +618,248 @@ const RUNNER_BEFORE = 2;
 const RUNNER_AFTER = 3;
 /** Lines of a runner call's argument list, opened on its line, whose strings are kept. */
 const RUNNER_ARGUMENT_LINES = 50;
-/** Shell commands that read their quoted arguments as text patterns or programs over text. */
-const TEXT_TOOLS = new Set(['sed', 'gsed', 'awk', 'gawk', 'mawk', 'nawk', 'jq', 'yq']);
-/** Words a shell command may start with before its name. */
-const COMMAND_PREFIXES = new Set(['sudo', 'xargs', 'env', 'command', 'then', 'do', 'else', 'time', 'nice']);
+/** A line that opens a function body: `=> {`, `function (...) {`, `do |x|`, `sub {`, `lambda`. */
+const FUNCTION_BODY = /=>\s*\{|\bfunction\b[^{\n]{0,200}\{|\bdo(?:\s*\|[^|\n]{0,200}\|)?\s*$|\bsub\s*\{/;
+/** The word after `<<` that ends a here-document: `EOF`, `-'EOF'`, `"EOF"`, `\EOF`. */
+const HEREDOC_WORD = /-?\s*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([A-Za-z_][\w.-]*))/y;
 
 /**
- * Whether a bare shell line runs a text tool: `sed`, `awk`, `jq`, `yq`, or
- * `perl` or `ruby` with `-n` or `-p`. Linear.
+ * Where a shell line opens a here-document, and its terminator: the first
+ * `<<` outside quotes, a comment, and arithmetic (`(( a << b ))`) that is
+ * not a here-string (`<<<`). Linear.
  */
-function textTool(bare: string): boolean {
-  for (const segment of bare.split(/[;&|(){}]/)) {
-    const words = segment.trim().split(/\s+/);
-    let k = 0;
-    while (k < words.length && (COMMAND_PREFIXES.has(words[k]) || /^[A-Za-z_]\w*=/.test(words[k]))) k++;
-    if (k >= words.length) continue;
-    const head = words[k].slice(words[k].lastIndexOf('/') + 1);
-    if (TEXT_TOOLS.has(head)) return true;
-    if (head === 'perl' || head === 'ruby') {
-      for (let j = k + 1; j < words.length && words[j].startsWith('-'); j++) if (/^-[\w:]*[np]/.test(words[j])) return true;
+function heredocStart(raw: string): { index: number; terminator: string } | undefined {
+  let quote: string | null = null;
+  let arithmetic = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote !== null) {
+      if (ch === '\\' && quote === '"') i++;
+      else if (ch === quote) quote = null;
+      continue;
     }
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]))) return undefined;
+    if (ch === '(' && raw[i + 1] === '(') {
+      arithmetic++;
+      i++;
+    } else if (ch === ')' && raw[i + 1] === ')' && arithmetic > 0) {
+      arithmetic--;
+      i++;
+    } else if (ch === '<' && raw[i + 1] === '<') {
+      if (raw[i + 2] === '<' || arithmetic > 0) {
+        while (raw[i + 1] === '<') i++;
+        continue;
+      }
+      HEREDOC_WORD.lastIndex = i + 2;
+      const m = HEREDOC_WORD.exec(raw);
+      if (m) return { index: i, terminator: m[1] ?? m[2] ?? m[3] };
+      i++;
+    }
+  }
+  return undefined;
+}
+/** Programs whose here-document is code in another language. */
+const HEREDOC_PROGRAMS = /^(?:python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|osascript)$/;
+/** Here-document programs whose code is read as that language. */
+const HEREDOC_LANGUAGES: Array<[RegExp, ScriptLanguage, Dialect?]> = [
+  [/^(?:python[0-9.]*|pypy[0-9.]*)$/, 'hash'],
+  [/^ruby$/, 'hash', 'ruby'],
+  [/^perl$/, 'hash', 'perl'],
+  [/^(?:node|nodejs|deno|bun)$/, 'slash'],
+];
+/** Shell commands that read their quoted arguments as text patterns or programs over text. */
+const TEXT_TOOLS = new Set(['sed', 'gsed', 'awk', 'gawk', 'mawk', 'nawk', 'jq', 'yq']);
+/** Shell commands that search: their arguments are patterns. */
+const SEARCH_HEADS = new Set(['grep', 'egrep', 'fgrep', 'zgrep', 'ripgrep', 'ugrep', 'pcregrep', 'rg', 'ag', 'ack', 'semgrep']);
+/** Words a shell command may start with before its name; the commands among them run what follows. */
+const COMMAND_PREFIXES = new Set(['sudo', 'doas', 'xargs', 'env', 'command', 'builtin', 'nohup', 'setsid', 'stdbuf', 'nice', 'ionice', 'time', 'timeout', 'then', 'do', 'else', 'if', 'elif', 'while', 'until', '!']);
+/** Prefix flags that take a value: `sudo -u user`, `nice -n 10`, `timeout -s KILL`. */
+const PREFIX_VALUE_FLAGS = new Set(['-u', '-g', '-n', '-s', '-k', '-C', '-D', '-h', '-p', '-U', '-i', '-o', '-c', '-I', '-L', '-P', '-d']);
+/** Commands that pass their arguments to nothing that runs them. */
+const NO_HAND_OFF = new Set([
+  'echo', 'printf', 'test', '[', '[[', 'local', 'export', 'readonly', 'declare', 'typeset', 'return', 'exit', 'shift',
+  'unset', 'read', 'let', 'true', 'false', ':', 'case', 'cd', 'pushd', 'popd', 'mkdir', 'rmdir', 'rm', 'ls', 'touch',
+  'basename', 'dirname', 'realpath', 'readlink', 'wc', 'sort', 'uniq', 'head', 'tail', 'cut', 'tr', 'cat', 'column',
+  'fold', 'nl', 'stat', 'file', 'diff', 'cmp', 'md5sum', 'sha256sum', 'shasum', 'date', 'sleep', 'wait', 'jobs',
+  'for', 'select', 'in', 'esac', 'done', 'fi', 'function', '((', 'getopts',
+]);
+/** Commands that, piped into, print or filter what they read and run nothing. */
+const PIPE_FILTERS = new Set(['sort', 'uniq', 'head', 'tail', 'wc', 'tr', 'cut', 'cat', 'column', 'fold', 'nl', 'less', 'more', 'base64']);
+
+interface ShellSegment {
+  text: string;
+  /** Where the segment starts in its line. */
+  start: number;
+  /** Its output is piped into the next segment. */
+  piped: boolean;
+}
+
+/** A shell line split into commands at unquoted `;`, `&`, `|`, brackets and braces, its comment cut. Linear. */
+function shellSegments(raw: string): ShellSegment[] {
+  const out: ShellSegment[] = [];
+  let start = 0;
+  let quote: string | null = null;
+  let end = raw.length;
+  /** Depth inside an array's `=( ... )`, whose words are values, not commands. */
+  let array = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote !== null) {
+      if (ch === '\\' && quote === '"') i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(' && (array > 0 || raw[i - 1] === '=')) {
+      array++;
+      continue;
+    }
+    if (array > 0) {
+      if (ch === ')') array--;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]))) {
+      end = i;
+      break;
+    }
+    if (';&|(){}'.includes(ch)) {
+      // `2>&1`, `&>`, `>&2`: a redirect, not a separator.
+      if (ch === '&' && (raw[i - 1] === '>' || raw[i + 1] === '>' || raw[i - 1] === '<')) continue;
+      out.push({ text: raw.slice(start, i), start, piped: ch === '|' && raw[i + 1] !== '|' && raw[i - 1] !== '|' });
+      start = i + 1;
+    }
+  }
+  out.push({ text: raw.slice(start, end), start, piped: false });
+  return out;
+}
+
+/** The command a shell segment runs, after prefixes and assignments: its basename, or `$` for a variable. */
+function commandHead(text: string): { head: string; at: number } | undefined {
+  const words = text.trim().split(/\s+/);
+  let k = 0;
+  while (k < words.length) {
+    const word = words[k];
+    if (/^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/.test(word)) {
+      k++;
+      continue;
+    }
+    if (!COMMAND_PREFIXES.has(word)) break;
+    k++;
+    // The prefix's own flags, a flag's value, and `timeout`'s duration.
+    while (k < words.length && words[k].startsWith('-') && words[k].length > 1) k += PREFIX_VALUE_FLAGS.has(words[k]) ? 2 : 1;
+    if (word === 'timeout' && k < words.length) k++;
+  }
+  if (k >= words.length || words[k] === '') return undefined;
+  const word = words[k].replace(/^\\/, '');
+  if (/^["']?\$/.test(word)) return { head: '$', at: k };
+  return { head: word.slice(word.lastIndexOf('/') + 1).replace(/["']/g, ''), at: k };
+}
+
+/** Whether a shell segment holds a quoted string with more than variable references. */
+function holdsText(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch !== "'" && ch !== '"') continue;
+    const close = ch === "'" ? text.indexOf("'", i + 1) : closingQuote(text, i + 1, '"');
+    const body = text.slice(i + 1, close < 0 ? text.length : close);
+    if (body.replace(/\$\{[^}\n]{0,200}\}|\$(?:[A-Za-z_]\w*|[@*#?$!\d])/g, '').trim() !== '') return true;
+    if (close < 0) return false;
+    i = close;
   }
   return false;
 }
-/** A text tool's program that runs commands: `system(...)`, a pipe to or from a command, `qx`, backticks. */
-const TEXT_TOOL_RUNS = /\bsystem\s*\(|\b(?:popen|exec|qx)\b|\|\s*getline\b|\|\s*["']|\x60/;
+
+/** Whether a shell segment runs a text tool: `sed`, `awk`, `jq`, `yq`, or `perl` or `ruby` reading lines (`-n`, `-p`). */
+function textToolSegment(text: string): boolean {
+  const command = commandHead(text);
+  if (command === undefined) return false;
+  if (TEXT_TOOLS.has(command.head)) return true;
+  if (command.head !== 'perl' && command.head !== 'ruby') return false;
+  const words = text.trim().split(/\s+/);
+  // `-n`, `-p`, `-lne`, `-pi`: not a library (`-r`, `-M`), a path (`-I`), or a separator (`-F`).
+  for (let j = command.at + 1; j < words.length && words[j].startsWith('-'); j++) if (/^-(?![rMmIFCxdWEK])[\w.]*[np]/.test(words[j])) return true;
+  return false;
+}
+
+/**
+ * Whether a shell line's strings are only text-tool arguments: a text tool
+ * runs on it, and every command that holds a quoted string is a text tool or
+ * a search. Linear.
+ */
+function textToolLine(raw: string): boolean {
+  let tool = false;
+  for (const segment of shellSegments(raw)) {
+    if (textToolSegment(segment.text)) {
+      tool = true;
+      continue;
+    }
+    const command = commandHead(segment.text);
+    if (command !== undefined && SEARCH_HEADS.has(command.head)) continue;
+    if (holdsText(segment.text)) return false;
+  }
+  return tool;
+}
+
+/**
+ * A text tool's program that runs commands: `system(...)`, `popen`, `exec`,
+ * `spawn`, `qx`, `%x`, `Open3`, backticks, `getline` from a command, awk's
+ * `print ... | cmd`, Perl's `open(F, "|cmd")`, and sed's `e` flag.
+ */
+const TEXT_TOOL_RUNS =
+  /\bsystem\s*\(|\b(?:popen|exec|qx|spawn|syscall)\b|\bOpen3\b|\bIO\.popen\b|%x|\|\s*getline\b|\|\s*["']|\x60|\bprintf?\b[^;}\n]{0,300}?\|\s*[\w$"']|\bopen\s*\([^)\n]{0,200}["']\s*\||[\/#|!,:@]\s*[gpIiMm0-9]*e[gpIiMm0-9]*\s*['";}]/;
+
+/**
+ * The variables a shell line hands to a program that may run them: those of
+ * a command named by a variable, or passed to a command other than a test, a
+ * builtin that runs nothing, a text tool, a search, or a function of the
+ * script that does not run its arguments; and those printed into a file or a
+ * pipe to a program. Linear.
+ */
+function handOffNames(raw: string, localFunctions: Set<string>, use: (name: string) => void, onSegment?: (segment: string) => void): void {
+  const segments = shellSegments(raw);
+  const searches = searchSegments(raw);
+  let s = 0;
+  for (let k = 0; k < segments.length; k++) {
+    const segment = segments[k];
+    // Both lists run in order of position, so one pass finds the search a segment starts in.
+    while (s < searches.length && searches[s][1] <= segment.start) s++;
+    if (s < searches.length && segment.start >= searches[s][0]) continue;
+    const names = [...segment.text.matchAll(SHELL_VARIABLE)].map((m) => m[1]);
+    if (names.length === 0 && !POSITIONAL.test(segment.text)) continue;
+    const command = commandHead(segment.text);
+    if (command === undefined) continue;
+    let handed: boolean;
+    if (command.head === '$') handed = true;
+    else if (TEXT_TOOLS.has(command.head) || SEARCH_HEADS.has(command.head) || textToolSegment(segment.text)) handed = false;
+    else if (command.head === 'echo' || command.head === 'printf') {
+      const next = segment.piped ? commandHead(segments[k + 1]?.text ?? '') : undefined;
+      const intoProgram = next !== undefined && !PIPE_FILTERS.has(next.head) && !TEXT_TOOLS.has(next.head) && !SEARCH_HEADS.has(next.head);
+      handed = intoProgram || />{1,2}\s*(?!&|\/dev\/(?:null|stderr|stdout|tty)\b)\S/.test(shellBare(segment.text).bare);
+    } else handed = !NO_HAND_OFF.has(command.head) && !localFunctions.has(command.head);
+    if (!handed) continue;
+    for (const name of names) use(name);
+    onSegment?.(segment.text);
+  }
+}
 
 export interface ThreatOptions {
   /** Report every finding at this line (a command taken from a manifest). */
@@ -744,28 +961,48 @@ const ARG_LOOP = /\bfor\s+([A-Za-z_]\w*)\s*(?:;|do\b|$|in\s+"?\$\{?[@*])/;
  * was copied to, outside a search command. A call's backslash-continued
  * lines belong to it.
  */
-function shellRunners(parsed: ParsedLine[], bare: (ShellBare | undefined)[]): boolean[] {
+interface ShellRunners {
+  /** Lines that run a string. */
+  runs: boolean[];
+  /** Calls to a function of this text that neither runs its arguments nor hands them to a program. */
+  localCalls: boolean[];
+}
+
+function shellRunners(parsed: ParsedLine[], bare: (ShellBare | undefined)[], heredoc: (string | undefined)[], localFunctions: Set<string>): ShellRunners {
   const n = parsed.length;
   const runs = parsed.map((p, i) => p.keep && (bare[i]!.substitution || SHELL_RUNNER.test(bare[i]!.bare)));
+  const localCalls = new Array<boolean>(n).fill(false);
   const functions = new Map<string, boolean>();
   let current: string | undefined;
   /** Names that the current function copies its arguments to. */
   let args = new Set<string>();
+  const readsArgument = (text: string): boolean => POSITIONAL.test(text) || [...text.matchAll(SHELL_VARIABLE)].some((v) => args.has(v[1]));
   for (let i = 0; i < n; i++) {
     if (!parsed[i].keep) continue;
     const raw = parsed[i].raw;
-    const def = SHELL_FUNCTION.exec(raw);
+    const def = heredoc[i] === undefined ? SHELL_FUNCTION.exec(raw) : null;
     if (def) {
       current = def[1] ?? def[2];
       args = new Set();
       if (!functions.has(current)) functions.set(current, false);
     }
     // A body is read up to the next definition: reading too far only keeps more strings whole.
-    if (current === undefined) continue;
+    if (current === undefined || functions.get(current)) continue;
+    // A here-document expands the arguments it names into what it feeds.
+    if (heredoc[i] !== undefined) {
+      if (readsArgument(raw)) functions.set(current, true);
+      continue;
+    }
     for (const m of raw.matchAll(ARG_ASSIGN)) if (POSITIONAL.test(m[2]) || [...m[2].matchAll(SHELL_VARIABLE)].some((v) => args.has(v[1]))) args.add(m[1]);
     const loop = ARG_LOOP.exec(raw);
     if (loop) args.add(loop[1]);
-    if (!runs[i] || functions.get(current)) continue;
+    if (!runs[i]) {
+      // An argument handed to a program (`su -c "$1"`, `echo "$1" >> ~/.bashrc`) may be run.
+      let hands = false;
+      if (!bare[i]!.open) handOffNames(raw, localFunctions, () => undefined, (segment) => (hands ||= readsArgument(segment)));
+      if (hands) functions.set(current, true);
+      continue;
+    }
     let rest = '';
     let at = 0;
     for (const [start, end] of searchSegments(raw)) {
@@ -773,16 +1010,17 @@ function shellRunners(parsed: ParsedLine[], bare: (ShellBare | undefined)[]): bo
       at = end;
     }
     rest += raw.slice(at);
-    if (POSITIONAL.test(rest) || [...rest.matchAll(SHELL_VARIABLE)].some((v) => args.has(v[1]))) functions.set(current, true);
+    if (readsArgument(rest)) functions.set(current, true);
   }
-  if (![...functions.values()].includes(true)) return runs;
   let command: string | undefined;
   for (let i = 0; i < n; i++) {
     const continued = i > 0 && parsed[i - 1].raw.trimEnd().endsWith('\\');
-    if (!continued) command = parsed[i].keep && !SHELL_FUNCTION.test(parsed[i].raw) ? SHELL_COMMAND_WORD.exec(parsed[i].raw)?.[1] : undefined;
-    if (command !== undefined && functions.get(command) === true && parsed[i].keep) runs[i] = true;
+    if (!continued) command = parsed[i].keep && heredoc[i] === undefined && !SHELL_FUNCTION.test(parsed[i].raw) ? SHELL_COMMAND_WORD.exec(parsed[i].raw)?.[1] : undefined;
+    if (command === undefined || !parsed[i].keep || !functions.has(command)) continue;
+    if (functions.get(command) === true) runs[i] = true;
+    else localCalls[i] = true;
   }
-  return runs;
+  return { runs, localCalls };
 }
 
 /** `NAME = value` (also `+=` and Perl's `.=`) in a program. */
@@ -799,8 +1037,6 @@ const PERL_FOREACH = /^\s*for(?:each)?\s+(?:my\s+|our\s+)?\$([A-Za-z_]\w*)\s*\(/
 /** A callback's first parameter takes each element: `rules.forEach((rule) => ...)`. */
 const ITERATION = /(?<![\w$])[A-Za-z_$][\w$]*\s*\.\s*(?:forEach|map|filter|some|every|find|findIndex|flatMap)\s*\(\s*(?:async\s+)?(?:function\b\s*(?:\w+\s*)?)?(?:\(\s*)?(?:[[{]\s*)?([A-Za-z_$][\w$]*)/g;
 
-/** A shell line that runs a variable's value as its command: `$CMD args`. */
-const SHELL_VARIABLE_COMMAND = /^\s*(?:(?:then|do|else|&&|\|\|)\s+)?["']?\$\{?([A-Za-z_]\w*)/;
 const IDENTIFIER = /[A-Za-z_]\w*/g;
 const SHELL_VARIABLE = /\$\{?([A-Za-z_]\w*)/g;
 /** A name interpolated into a string: `f"{cmd}"`, `` `${cmd}` ``, `"#{cmd}"`. */
@@ -1077,7 +1313,10 @@ function shellPatternUses(parsed: ParsedLine[], bare: (ShellBare | undefined)[],
     for (let m = SEARCH_COMMAND.exec(t); m !== null; m = SEARCH_COMMAND.exec(t)) {
       const end = segmentEnd(t, m.index + m[0].length);
       reader[i] = true;
-      for (const v of t.slice(m.index, end).matchAll(SHELL_VARIABLE)) names.add(v[1]);
+      const segment = t.slice(m.index, end);
+      // `printf '%s\n' "${SIGS[@]}" | grep -Ef -`: what the line prints is the pattern list.
+      const fromInput = /\s-[a-zA-Z]*f\s*(?:-|\/dev\/stdin)(?=\s|$)|--file=(?:-|\/dev\/stdin)(?=\s|$)/.test(segment);
+      for (const v of (fromInput ? t : segment).matchAll(SHELL_VARIABLE)) names.add(v[1]);
       SEARCH_COMMAND.lastIndex = Math.max(end, m.index + m[0].length);
     }
     SEARCH_COMMAND.lastIndex = 0;
@@ -1213,11 +1452,46 @@ function codeLines(text: string, language: ScriptLanguage, firstLine: number, di
   }
   const n = parsed.length;
   const bare = shell ? parsed.map((p) => (p.keep ? shellBare(p.raw) : undefined)) : [];
+  // Here-document bodies: the command each feeds, or undefined.
+  const heredoc: (string | undefined)[] = new Array(n).fill(undefined);
+  const localFunctions = new Set<string>();
+  /** Here-document bodies fed to Python, Ruby, Perl, or Node, read as code in that language: first line -> body. */
+  const programBodies = new Map<number, { to: number; language: ScriptLanguage; dialect?: Dialect }>();
+  if (shell) {
+    let terminator: string | undefined;
+    let feeds = '';
+    let from = -1;
+    const closeBody = (to: number): void => {
+      const program = HEREDOC_LANGUAGES.find(([re]) => re.test(feeds));
+      if (program !== undefined && to >= from) programBodies.set(from, { to, language: program[1], dialect: program[2] });
+    };
+    for (let i = 0; i < n; i++) {
+      const raw = parsed[i].raw;
+      if (terminator !== undefined) {
+        if (raw.trim() === terminator) {
+          terminator = undefined;
+          closeBody(i - 1);
+        } else heredoc[i] = feeds;
+        continue;
+      }
+      const def = SHELL_FUNCTION.exec(raw);
+      if (def) localFunctions.add(def[1] ?? def[2]);
+      if (!parsed[i].keep || !raw.includes('<<')) continue;
+      const open = heredocStart(raw);
+      if (open === undefined) continue;
+      terminator = open.terminator;
+      const before = shellSegments(raw.slice(0, open.index));
+      feeds = commandHead(before[before.length - 1].text)?.head ?? '';
+      from = i + 1;
+    }
+    if (terminator !== undefined) closeBody(n - 1);
+  }
   // Which lines run a string, which read patterns, and which build a value
   // that either reads: a string is kept whole where code runs it, removed
   // where it only feeds patterns, and otherwise read with a barrier in its
   // regex syntax.
-  const runners = shell ? { runs: shellRunners(parsed, bare), searches: [] } : programRunners(parsed, lexDialect);
+  const shellRun = shell ? shellRunners(parsed, bare, heredoc, localFunctions) : undefined;
+  const runners = shellRun !== undefined ? { runs: shellRun.runs, searches: [] } : programRunners(parsed, lexDialect);
   const { runs } = runners;
   const { sources, assigns } = valueSources(parsed, language, bare);
   const patterns = shell ? shellPatternUses(parsed, bare, runs) : programPatternUses(parsed, runs, runners.searches, language === 'hash');
@@ -1227,14 +1501,12 @@ function codeLines(text: string, language: ScriptLanguage, firstLine: number, di
     else for (const m of p.code.matchAll(IDENTIFIER)) use(m[0]);
     for (const m of p.raw.matchAll(INTERPOLATED)) use(m[1]);
   };
+  const shellTest: boolean[] | undefined = 'test' in patterns ? (patterns.test as boolean[]) : undefined;
   const runFed = reach(n, sources, (use) => {
     for (let i = 0; i < n; i++) {
       if (!parsed[i].keep) continue;
       if (runs[i]) lineNames(i, use);
-      if (shell) {
-        const command = SHELL_VARIABLE_COMMAND.exec(parsed[i].raw);
-        if (command) use(command[1]);
-      }
+      if (shell && !runs[i] && !assigns[i] && heredoc[i] === undefined && !shellTest?.[i] && !bare[i]!.open) handOffNames(parsed[i].raw, localFunctions, use);
     }
   }, lineNames);
   // A value read as patterns is followed back only through lines that build
@@ -1246,7 +1518,8 @@ function codeLines(text: string, language: ScriptLanguage, firstLine: number, di
       return;
     }
     // A shell loop's variable takes its values from the loop's list alone:
-    // `for p in "${PATTERNS[@]}"; do grep -E "$p" f; done`.
+    // `for p in "${PATTERNS[@]}"; do grep -E "$p" f; done`. A loop that also
+    // runs or hands off its variable feeds a runner, which keeps the list whole.
     const loop = shell ? FOR_IN.exec(parsed[i].raw) : null;
     if (loop) {
       const list = parsed[i].raw.slice(loop.index + loop[0].length).split(/;|\bdo\b/)[0];
@@ -1257,15 +1530,16 @@ function codeLines(text: string, language: ScriptLanguage, firstLine: number, di
     for (const name of patterns.names) use(name);
   }, patternLineNames);
   const patternCalls = shell ? shellPatternCalls(parsed, bare, runs) : [];
-  const shellTest: boolean[] | undefined = 'test' in patterns ? (patterns.test as boolean[]) : undefined;
   // A program line inside the argument list a runner call opens is part of
   // what it runs, whatever else the line reads.
   const runnerArgument = new Array<boolean>(n).fill(false);
   if (!shell) {
     const close = bracketCloses(parsed.map((p) => (p.keep ? bracketDelta(p.code) : 0)));
-    for (let i = 0, until = -1; i < n; i++) {
-      if (i <= until) runnerArgument[i] = true;
+    // A callback's body (`(err, out) => {`, `function () {`, `do |x|`) is code of its own.
+    for (let i = 0, until = -1, body = -1; i < n; i++) {
+      if (i <= until && i > body) runnerArgument[i] = true;
       if (runs[i] && parsed[i].keep && close[i] > i) until = Math.max(until, Math.min(close[i], i + RUNNER_ARGUMENT_LINES));
+      if (i <= until && close[i] > i && FUNCTION_BODY.test(parsed[i].code)) body = Math.max(body, close[i] - 1);
     }
   }
   let lastRunner = -Infinity;
@@ -1275,6 +1549,15 @@ function codeLines(text: string, language: ScriptLanguage, firstLine: number, di
     nextRunner[i] = next;
   }
   for (let i = 0; i < n; i++) {
+    const body = programBodies.get(i);
+    if (body !== undefined) {
+      const program = codeLines(lines.slice(i, body.to + 1).join('\n'), body.language, firstLine + i, body.dialect);
+      all.push(...program.all);
+      behavior.push(...program.behavior);
+      differs ||= program.differs;
+      i = body.to;
+      continue;
+    }
     const { raw, code, continued, keep } = parsed[i];
     if (runs[i]) lastRunner = i;
     if (!keep) continue;
@@ -1288,10 +1571,15 @@ function codeLines(text: string, language: ScriptLanguage, firstLine: number, di
     let mode: StringMode;
     if (runs[i] || runFed[i] || runnerArgument[i]) mode = 'keep';
     else if (shell ? (patternFed[i] && assigns[i]) || patternCalls[i] : (patternFed[i] || patterns.reader[i]) && onlyPatternCalls(code)) mode = 'remove';
+    // A here-document fed to Python, Node, Ruby, Perl, or PHP is program code.
+    else if (heredoc[i] !== undefined && HEREDOC_PROGRAMS.test(heredoc[i]!)) mode = 'barrier';
     // A shell command hands its strings to programs that may run them (`su
     // -c`, `python -c`, `ssh`, `crontab`, a file run later): they are kept,
     // except as arguments of a text tool that runs nothing.
-    else if (shell) mode = textTool(bare[i]!.bare) && !TEXT_TOOL_RUNS.test(raw) ? 'barrier' : 'keep';
+    // A call to a function of this text that neither runs its arguments nor
+    // hands them to a program passes them as data.
+    else if (shellRun?.localCalls[i]) mode = 'barrier';
+    else if (shell) mode = heredoc[i] === undefined && textToolLine(raw) && !TEXT_TOOL_RUNS.test(raw) ? 'barrier' : 'keep';
     else if (i - lastRunner <= RUNNER_BEFORE || nextRunner[i] - i <= RUNNER_AFTER) mode = 'keep';
     else mode = 'barrier';
     const plainText = withoutPatterns(raw, language, !continued, mode, lexDialect, runs[i]);
