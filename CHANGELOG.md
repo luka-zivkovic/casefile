@@ -82,18 +82,23 @@ All notable changes to Casefile are recorded here.
   - comments, regex literals, and the arguments of search commands (`grep`,
     `rg`, `ugrep`, `ack`, `semgrep`, `Select-String`, `findstr`) and pattern
     calls (`re.search(...)`, `.includes(...)`) are removed;
-  - a string that reads as a regex is cut at its regex syntax: the line keeps
-    the piece before the first cut and each later piece is read as a line of
-    its own, so `curl .* \| sh` falls apart while a command with `#.*` tacked
-    on stays whole up to the `#`;
+  - in a program, and in shell in the arguments of a text tool that runs
+    nothing (`sed`, `awk`, `jq`, `yq`, `perl -n`/`-p`), a string that reads as
+    a regex is cut at its regex syntax: the line keeps the piece before the
+    first cut and each later piece is read as a line of its own, so
+    `curl .* \| sh` falls apart while a command with `#.*` tacked on stays
+    whole up to the `#`; other shell commands keep their strings whole, since
+    they may hand them to a program that runs them (`su -c`, `python -c`,
+    `ssh`, `crontab`, a file run later);
   - a string is removed whole only where it feeds a pattern reader (a regex
     call, a match or containment test, a search command's arguments or argv,
     a `[[ ... =~ ... ]]` test) through values built only from literals and
     pattern calls, or is passed to a function of the same script that reads
     its arguments only in search commands;
   - a string is kept whole where code runs it: on a line that runs a string,
-    on a line that builds a value such a line uses, and in a program within
-    two lines before or three after such a line. Runners include process
+    on a line that builds a value such a line uses, and in a program inside
+    the argument list a runner call opens and within two lines before or
+    three after such a line. Runners include process
     calls, code sinks, `shell=True`, `system`, `exec`, `qx`, `%x`,
     `Kernel.system`, Ruby and Perl backticks, PHP's shell functions,
     `Invoke-Expression`, `execa`, `shell.exec`, `require("child_process")`

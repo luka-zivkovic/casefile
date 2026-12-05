@@ -616,6 +616,33 @@ const SHELL_RUNNER = new RegExp(
 /** Lines before and after a program line where the call that runs it may sit. */
 const RUNNER_BEFORE = 2;
 const RUNNER_AFTER = 3;
+/** Lines of a runner call's argument list, opened on its line, whose strings are kept. */
+const RUNNER_ARGUMENT_LINES = 50;
+/** Shell commands that read their quoted arguments as text patterns or programs over text. */
+const TEXT_TOOLS = new Set(['sed', 'gsed', 'awk', 'gawk', 'mawk', 'nawk', 'jq', 'yq']);
+/** Words a shell command may start with before its name. */
+const COMMAND_PREFIXES = new Set(['sudo', 'xargs', 'env', 'command', 'then', 'do', 'else', 'time', 'nice']);
+
+/**
+ * Whether a bare shell line runs a text tool: `sed`, `awk`, `jq`, `yq`, or
+ * `perl` or `ruby` with `-n` or `-p`. Linear.
+ */
+function textTool(bare: string): boolean {
+  for (const segment of bare.split(/[;&|(){}]/)) {
+    const words = segment.trim().split(/\s+/);
+    let k = 0;
+    while (k < words.length && (COMMAND_PREFIXES.has(words[k]) || /^[A-Za-z_]\w*=/.test(words[k]))) k++;
+    if (k >= words.length) continue;
+    const head = words[k].slice(words[k].lastIndexOf('/') + 1);
+    if (TEXT_TOOLS.has(head)) return true;
+    if (head === 'perl' || head === 'ruby') {
+      for (let j = k + 1; j < words.length && words[j].startsWith('-'); j++) if (/^-[\w:]*[np]/.test(words[j])) return true;
+    }
+  }
+  return false;
+}
+/** A text tool's program that runs commands: `system(...)`, a pipe to or from a command, `qx`, backticks. */
+const TEXT_TOOL_RUNS = /\bsystem\s*\(|\b(?:popen|exec|qx)\b|\|\s*getline\b|\|\s*["']|\x60/;
 
 export interface ThreatOptions {
   /** Report every finding at this line (a command taken from a manifest). */
@@ -1214,13 +1241,33 @@ function codeLines(text: string, language: ScriptLanguage, firstLine: number, di
   // it from literals and pattern calls: a value computed by another call
   // (`for f in os.walk(root)`) is data, not a list of patterns.
   const patternLineNames = (i: number, use: (name: string) => void): void => {
-    if (shell ? bare[i] !== undefined && soleCommand(bare[i]!.bare) && !bare[i]!.substitution : onlyPatternCalls(parsed[i].code)) lineNames(i, use);
+    if (shell ? bare[i] !== undefined && soleCommand(bare[i]!.bare) && !bare[i]!.substitution : onlyPatternCalls(parsed[i].code)) {
+      lineNames(i, use);
+      return;
+    }
+    // A shell loop's variable takes its values from the loop's list alone:
+    // `for p in "${PATTERNS[@]}"; do grep -E "$p" f; done`.
+    const loop = shell ? FOR_IN.exec(parsed[i].raw) : null;
+    if (loop) {
+      const list = parsed[i].raw.slice(loop.index + loop[0].length).split(/;|\bdo\b/)[0];
+      if (!list.includes('$(') && !list.includes('`')) for (const m of list.matchAll(SHELL_VARIABLE)) use(m[1]);
+    }
   };
   const patternFed = reach(n, sources, (use) => {
     for (const name of patterns.names) use(name);
   }, patternLineNames);
   const patternCalls = shell ? shellPatternCalls(parsed, bare, runs) : [];
   const shellTest: boolean[] | undefined = 'test' in patterns ? (patterns.test as boolean[]) : undefined;
+  // A program line inside the argument list a runner call opens is part of
+  // what it runs, whatever else the line reads.
+  const runnerArgument = new Array<boolean>(n).fill(false);
+  if (!shell) {
+    const close = bracketCloses(parsed.map((p) => (p.keep ? bracketDelta(p.code) : 0)));
+    for (let i = 0, until = -1; i < n; i++) {
+      if (i <= until) runnerArgument[i] = true;
+      if (runs[i] && parsed[i].keep && close[i] > i) until = Math.max(until, Math.min(close[i], i + RUNNER_ARGUMENT_LINES));
+    }
+  }
   let lastRunner = -Infinity;
   const nextRunner = new Array<number>(n).fill(Infinity);
   for (let i = n - 1, next = Infinity; i >= 0; i--) {
@@ -1239,9 +1286,13 @@ function codeLines(text: string, language: ScriptLanguage, firstLine: number, di
       continue;
     }
     let mode: StringMode;
-    if (runs[i] || runFed[i]) mode = 'keep';
+    if (runs[i] || runFed[i] || runnerArgument[i]) mode = 'keep';
     else if (shell ? (patternFed[i] && assigns[i]) || patternCalls[i] : (patternFed[i] || patterns.reader[i]) && onlyPatternCalls(code)) mode = 'remove';
-    else if (!shell && (i - lastRunner <= RUNNER_BEFORE || nextRunner[i] - i <= RUNNER_AFTER)) mode = 'keep';
+    // A shell command hands its strings to programs that may run them (`su
+    // -c`, `python -c`, `ssh`, `crontab`, a file run later): they are kept,
+    // except as arguments of a text tool that runs nothing.
+    else if (shell) mode = textTool(bare[i]!.bare) && !TEXT_TOOL_RUNS.test(raw) ? 'barrier' : 'keep';
+    else if (i - lastRunner <= RUNNER_BEFORE || nextRunner[i] - i <= RUNNER_AFTER) mode = 'keep';
     else mode = 'barrier';
     const plainText = withoutPatterns(raw, language, !continued, mode, lexDialect, runs[i]);
     const plainCode = shell ? plainText : withoutPatterns(code, language, false, mode, lexDialect, runs[i]);
