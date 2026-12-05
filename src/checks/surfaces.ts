@@ -11,7 +11,10 @@
  * - settings: `.claude/settings*.json` and a plugin's `settings.json`
  *   (hooks, statusLine and helper commands, permission grants);
  * - slash commands and skills that run `!` shell steps, plus command and
- *   agent tool grants;
+ *   agent tool grants, and hooks, MCP servers, and permission modes declared
+ *   in skill, command, and agent frontmatter;
+ * - symlinks at any of these paths, which Claude Code follows and Casefile
+ *   does not: they become explicit coverage gaps;
  * - package.json scripts, including install lifecycle scripts;
  * - marketplace sources whose bytes are remote, missing, or produced by a
  *   command: these become explicit coverage gaps.
@@ -19,9 +22,11 @@
  * Commands found on any surface go through the same line rules as bundled
  * scripts and through runtime-fetch pinning analysis.
  */
+import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { isWithin, MARKETPLACE_MANIFEST } from '../discover.js';
+import { directPath, isWithin, MARKETPLACE_MANIFEST } from '../discover.js';
 import { parseFrontmatter } from '../frontmatter.js';
+import { frontmatterValue } from '../yaml-subset.js';
 import type { Finding, MarketplaceEntryRef } from '../types.js';
 import { isBinaryFile, VENDORED_DIRS, type WalkEntry } from '../walk.js';
 import { isBroadToolGrant, scanText } from './capability.js';
@@ -32,7 +37,9 @@ const INSTALL_SCRIPTS = new Set(['preinstall', 'install', 'postinstall', 'prepar
 const SETTINGS_COMMAND_KEYS = ['apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport', 'otelHeadersHelper'];
 const GIT_SOURCES = new Set(['github', 'url', 'git', 'git-subdir']);
 const COMMIT = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
-const EXACT_VERSION = /^=?=?v?\d+(\.\d+){1,3}([-+][0-9A-Za-z.-]+)?$/;
+/** An exact version: npm needs all three parts (`1.2` is the range 1.2.x); pip's `==1.2` is exact. */
+const EXACT_NPM_VERSION = /^=?v?\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$/;
+const EXACT_PIP_VERSION = /^(?:==)?v?\d+(\.\d+){0,3}([-+.]?[0-9A-Za-z.-]+)?$/;
 const PREVIEW = 100;
 
 type ServerKind = 'mcp' | 'lsp';
@@ -50,15 +57,60 @@ function preview(text: string): string {
   return text.length > PREVIEW ? text.slice(0, PREVIEW) + '…' : text;
 }
 
-/** 1-indexed line of the first occurrence of a JSON string value in `text`. */
-function jsonLineOf(text: string, value: string): number | undefined {
-  const needle = JSON.stringify(value).slice(1, -1);
-  const index = text.indexOf(needle);
-  return index < 0 ? undefined : text.slice(0, index).split('\n').length;
-}
+/**
+ * Line numbers in one text. Searches continue from the last hit, so looking
+ * up values in document order stays linear; after many misses it stops
+ * looking (the finding then has no line) rather than rescanning the text.
+ */
+class Locator {
+  private starts: number[] | undefined;
+  private cursor = 0;
+  private misses = 0;
 
-function textLineOf(text: string, index: number): number {
-  return text.slice(0, index).split('\n').length;
+  constructor(private readonly text: string) {}
+
+  lineAt(index: number): number {
+    if (this.starts === undefined) {
+      this.starts = [0];
+      for (let i = this.text.indexOf('\n'); i >= 0; i = this.text.indexOf('\n', i + 1)) this.starts.push(i + 1);
+    }
+    let lo = 0;
+    let hi = this.starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (this.starts[mid] <= index) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  }
+
+  /** Line of the next occurrence of a JSON string value. */
+  json(value: string): number | undefined {
+    const needle = JSON.stringify(value).slice(1, -1);
+    if (needle === '') return undefined;
+    let at = this.text.indexOf(needle, this.cursor);
+    if (at < 0 && this.misses < 64) {
+      this.misses++;
+      at = this.text.indexOf(needle);
+    }
+    if (at < 0) return undefined;
+    this.cursor = at + needle.length;
+    return this.lineAt(at);
+  }
+
+  /** Line of the next match of a global pattern. */
+  pattern(re: RegExp): number | undefined {
+    re.lastIndex = this.cursor;
+    let m = re.exec(this.text);
+    if (m === null && this.misses < 64) {
+      this.misses++;
+      re.lastIndex = 0;
+      m = re.exec(this.text);
+    }
+    if (m === null) return undefined;
+    this.cursor = m.index + m[0].length;
+    return this.lineAt(m.index);
+  }
 }
 
 function segments(rel: string): string[] {
@@ -144,7 +196,35 @@ function describeRemote(source: Record<string, unknown>): string {
 function remotePinned(source: Record<string, unknown>): boolean {
   const kind = String(source['source']);
   if (GIT_SOURCES.has(kind)) return typeof source['sha'] === 'string' && COMMIT.test(source['sha']);
-  return typeof source['version'] === 'string' && EXACT_VERSION.test(source['version']);
+  if (typeof source['version'] !== 'string') return false;
+  return (kind === 'pip' ? EXACT_PIP_VERSION : EXACT_NPM_VERSION).test(source['version']);
+}
+
+/** Directories whose contents Claude Code loads as plugin or skill components. */
+const COMPONENT_DIRS = new Set(['hooks', 'commands', 'agents', 'skills', 'plugins', '.claude', '.claude-plugin']);
+
+/**
+ * What Claude Code loads through a symlink at `rel`, when it loads anything
+ * there. `inside` is `rel` relative to its plugin; `pluginDir` says whether
+ * the symlink sits directly in a plugin directory.
+ */
+function autoRunRole(rel: string, inside: string, pluginDir: boolean, isDir: boolean): string | undefined {
+  if (isVendored(inside)) return undefined;
+  const name = path.posix.basename(rel);
+  const parent = path.posix.basename(path.posix.dirname(rel));
+  if (isDir) {
+    if (COMPONENT_DIRS.has(name)) return `the ${name} directory`;
+    if (COMPONENT_DIRS.has(parent)) return `a ${parent === 'plugins' ? 'plugin' : parent.replace(/s$/, '')} directory`;
+    return undefined;
+  }
+  if (/(^|\/)hooks\/.*\.json$|(^|\/)hooks\.json$/.test(rel)) return 'hooks';
+  if (name === '.mcp.json' || name === '.lsp.json') return 'server definitions';
+  if (/(^|\/)\.claude\/settings(\.local)?\.json$/.test(rel) || (name === 'settings.json' && pluginDir)) return 'settings';
+  if (parent === '.claude-plugin') return 'a plugin or marketplace manifest';
+  if (name === 'package.json') return 'package scripts';
+  if (name === 'SKILL.md') return 'a skill';
+  if (name.endsWith('.md') && (segments(rel).includes('commands') || segments(rel).includes('agents'))) return 'a command or agent';
+  return undefined;
 }
 
 class SurfaceScan {
@@ -154,14 +234,80 @@ class SurfaceScan {
   private readonly unparseable = new Set<string>();
   private readonly analyzed = new Set<string>();
   private readonly markdown = new Map<string, 'command' | 'agent' | 'skill'>();
+  private readonly locators = new Map<string, Locator>();
+  private readonly pluginRels: Set<string>;
+  private readonly realRoot: string;
 
   constructor(private readonly ctx: CheckContext) {
     this.byRel = new Map(ctx.files.filter((f) => !f.isSymlink).map((f) => [f.rel, f]));
+    this.pluginRels = new Set(ctx.plugins.map((p) => relTo(ctx.root, p.dir)));
+    let realRoot = ctx.root;
+    try {
+      realRoot = fs.realpathSync(ctx.root);
+    } catch {
+      // Discovery already read the root; keep the given path.
+    }
+    this.realRoot = realRoot;
+  }
+
+  private locate(text: string): Locator {
+    let locator = this.locators.get(text);
+    if (locator === undefined) {
+      locator = new Locator(text);
+      this.locators.set(text, locator);
+    }
+    return locator;
+  }
+
+  /** `rel` relative to the most specific plugin that contains it (or the artifact root). */
+  private withinPlugin(rel: string): string {
+    const parts = segments(rel);
+    for (let i = parts.length - 1; i > 0; i--) {
+      if (this.pluginRels.has(parts.slice(0, i).join('/'))) return parts.slice(i).join('/');
+    }
+    return rel;
+  }
+
+  /** A symlink where Claude Code loads a component, or whose target is outside the artifact, is a coverage gap. */
+  private symlink(entry: WalkEntry): void {
+    let real: string;
+    let isDir: boolean;
+    try {
+      real = fs.realpathSync(entry.abs);
+      isDir = fs.statSync(entry.abs).isDirectory();
+    } catch {
+      return; // a broken symlink loads nothing; supply-chain checks report it
+    }
+    const dir = path.posix.dirname(entry.rel);
+    const role = autoRunRole(entry.rel, this.withinPlugin(entry.rel), this.pluginRels.has(dir === '.' ? '.' : dir), isDir);
+    if (role !== undefined) {
+      this.findings.push(
+        finding(
+          'scan/symlink-not-analyzed',
+          'info',
+          `Claude Code follows this symlink to load ${role}; Casefile does not follow symlinks, so that content was not analyzed`,
+          entry.rel,
+        ),
+      );
+    } else if (!isWithin(this.realRoot, real)) {
+      this.findings.push(
+        finding(
+          'scan/symlink-not-analyzed',
+          'info',
+          'symlink target is outside the artifact, so its content is neither analyzed nor covered by artifact identity',
+          entry.rel,
+        ),
+      );
+    }
   }
 
   run(): Finding[] {
+    const skillFiles = new Set(this.ctx.skills.map((s) => relTo(this.ctx.root, path.join(s.dir, 'SKILL.md'))));
     for (const entry of this.ctx.files) {
-      if (entry.isSymlink) continue;
+      if (entry.isSymlink) {
+        this.symlink(entry);
+        continue;
+      }
       const rel = entry.rel;
       const name = path.posix.basename(rel);
       if (/(^|\/)hooks\/.*\.json$|(^|\/)hooks\.json$/.test(rel)) this.hookFile(rel, 'hook file');
@@ -170,11 +316,17 @@ class SurfaceScan {
       else if (/(^|\/)\.claude\/settings(\.local)?\.json$/.test(rel)) this.settingsFile(rel);
       else if (/(^|\/)\.claude-plugin\/plugin\.json$/.test(rel)) this.pluginManifest(rel);
       else if (name === 'package.json' && !segments(rel).includes('node_modules')) this.packageJson(rel);
-      if (name.endsWith('.md') && !isVendored(rel)) {
-        const parts = segments(rel).slice(0, -1);
-        if (name === 'SKILL.md') this.markdown.set(rel, 'skill');
-        else if (parts.includes('commands')) this.markdown.set(rel, 'command');
-        else if (parts.includes('agents')) this.markdown.set(rel, 'agent');
+      if (skillFiles.has(rel)) this.markdown.set(rel, 'skill');
+      else if (name.endsWith('.md')) {
+        // Vendored directories are judged inside the plugin, so a plugin that
+        // itself lives under `dist/` or `build/` is still read.
+        const inside = this.withinPlugin(rel);
+        if (!isVendored(inside)) {
+          const parts = segments(inside).slice(0, -1);
+          if (name === 'SKILL.md') this.markdown.set(rel, 'skill');
+          else if (parts.includes('commands')) this.markdown.set(rel, 'command');
+          else if (parts.includes('agents')) this.markdown.set(rel, 'agent');
+        }
       }
     }
     for (const plugin of this.ctx.plugins) {
@@ -240,8 +392,31 @@ class SurfaceScan {
       return [];
     }
     const rel = relTo(this.ctx.root, abs);
+    const reach = directPath(this.ctx.root, this.realRoot, abs);
+    if (reach === 'git') {
+      this.findings.push(
+        finding(
+          'scan/component-outside',
+          'info',
+          `declared ${what} path ${declared} is inside the root .git directory, which is not analyzed`,
+          declaredIn,
+        ),
+      );
+      return [];
+    }
+    if (reach === 'symlink' || reach === 'escapes') {
+      this.findings.push(
+        finding(
+          'scan/symlink-not-analyzed',
+          'info',
+          `declared ${what} path ${declared} is reached through a symlink, which Casefile does not follow; its content was not analyzed`,
+          declaredIn,
+        ),
+      );
+      return [];
+    }
     if (this.byRel.has(rel)) return [rel];
-    if (allowDir) {
+    if (allowDir && reach === 'direct') {
       const prefix = rel === '.' ? '' : `${rel}/`;
       const inside = [...this.byRel.keys()].filter((r) => r.startsWith(prefix)).sort();
       if (inside.length > 0) return inside;
@@ -284,7 +459,7 @@ class SurfaceScan {
   private hooks(value: unknown, rel: string, text: string, origin: string): void {
     for (const action of hookActions(value)) {
       if (action.command !== undefined) {
-        const line = jsonLineOf(text, action.command);
+        const line = this.locate(text).json(action.command);
         this.findings.push(
           finding(
             'capability/hook-shell-command',
@@ -303,7 +478,7 @@ class SurfaceScan {
             'warning',
             `${action.event} hook (${origin}) sends event data to ${host}${plaintext ? ' over unencrypted HTTP' : ''}`,
             rel,
-            jsonLineOf(text, action.url),
+            this.locate(text).json(action.url),
           ),
         );
       }
@@ -329,7 +504,7 @@ class SurfaceScan {
       if (typeof cfg['command'] === 'string') {
         const args = Array.isArray(cfg['args']) ? cfg['args'].filter((a): a is string => typeof a === 'string') : [];
         const argv = [cfg['command'], ...args];
-        const line = jsonLineOf(text, cfg['command']);
+        const line = this.locate(text).json(cfg['command']);
         const shown = argv.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(' ');
         this.findings.push(
           finding(
@@ -350,7 +525,7 @@ class SurfaceScan {
             'warning',
             `${label} "${name}" connects to ${host}${plaintext ? ' over unencrypted HTTP' : ''}`,
             rel,
-            jsonLineOf(text, cfg['url']),
+            this.locate(text).json(cfg['url']),
           ),
         );
       }
@@ -376,7 +551,7 @@ class SurfaceScan {
       if (typeof settings[key] === 'string') commands.push([key, settings[key] as string]);
     }
     for (const [key, command] of commands) {
-      const line = jsonLineOf(doc.text, command);
+      const line = this.locate(doc.text).json(command);
       this.findings.push(
         finding('capability/settings-command', 'warning', `settings ${key} runs a command automatically: ${preview(command)}`, rel, line),
       );
@@ -393,7 +568,7 @@ class SurfaceScan {
             'warning',
             `settings pre-approve unscoped shell access or every tool without prompting: ${broad}`,
             rel,
-            jsonLineOf(doc.text, broad),
+            this.locate(doc.text).json(broad),
           ),
         );
       }
@@ -404,7 +579,7 @@ class SurfaceScan {
             'warning',
             'settings set defaultMode to bypassPermissions, so tools run without permission prompts',
             rel,
-            jsonLineOf(doc.text, 'bypassPermissions'),
+            this.locate(doc.text).json('bypassPermissions'),
           ),
         );
       }
@@ -440,6 +615,11 @@ class SurfaceScan {
       }
     }
     if (baseDir !== undefined) {
+      for (const p of pathList(value['skills'])) {
+        for (const target of this.component(baseDir, p, rel, 'skills', true)) {
+          if (path.posix.basename(target) === 'SKILL.md') this.markdown.set(target, 'skill');
+        }
+      }
       for (const [key, kind] of [['commands', 'command'], ['agents', 'agent']] as const) {
         for (const p of pathList(value[key])) {
           for (const target of this.component(baseDir, p, rel, key, true)) {
@@ -463,7 +643,7 @@ class SurfaceScan {
     if (doc === null || !isRecord(doc.value) || !isRecord(doc.value['scripts'])) return;
     for (const [name, command] of Object.entries(doc.value['scripts'])) {
       if (typeof command !== 'string') continue;
-      const line = jsonLineOf(doc.text, command);
+      const line = this.locate(doc.text).json(command);
       if (INSTALL_SCRIPTS.has(name)) {
         this.findings.push(
           finding(
@@ -495,8 +675,8 @@ class SurfaceScan {
 
   private marketplaceEntry(entry: MarketplaceEntryRef, rel: string, text: string): void {
     const label = entry.name === undefined ? `plugins[${entry.index}]` : `plugin "${entry.name}"`;
-    const nameMatch = entry.name === undefined ? null : new RegExp(`"name"\\s*:\\s*${escapeRegExp(JSON.stringify(entry.name))}`).exec(text);
-    const line = nameMatch === null ? undefined : textLineOf(text, nameMatch.index);
+    const line =
+      entry.name === undefined ? undefined : this.locate(text).pattern(new RegExp(`"name"\\s*:\\s*${escapeRegExp(JSON.stringify(entry.name))}`, 'g'));
     const source = entry.source;
     switch (source.kind) {
       case 'local':
@@ -506,7 +686,7 @@ class SurfaceScan {
           finding(
             'scan/marketplace-source-missing',
             'info',
-            `${label} source ${source.path} is not a directory inside the artifact that can be analyzed`,
+            `${label} source ${source.path} ${source.reason ?? 'is not a directory inside the artifact that can be analyzed'}`,
             rel,
             line,
           ),
@@ -517,7 +697,7 @@ class SurfaceScan {
           finding(
             'scan/marketplace-source-outside',
             'info',
-            `${label} source ${source.path} resolves outside the artifact; its content was not analyzed`,
+            `${label} source ${source.path} ${source.reason ?? 'resolves outside the artifact'}; its content was not analyzed`,
             rel,
             line,
           ),
@@ -586,6 +766,53 @@ class SurfaceScan {
     this.components(entry.value, baseDir, MARKETPLACE_MANIFEST, text, 'marketplace entry');
   }
 
+  /** Hooks, MCP servers, and permission modes declared in a skill's, command's, or agent's frontmatter. */
+  private frontmatterSurfaces(text: string, rel: string, kind: 'command' | 'agent' | 'skill'): void {
+    for (const key of ['hooks', 'mcpServers'] as const) {
+      const declared = frontmatterValue(text, key);
+      if (declared === undefined) continue;
+      if ('unreadable' in declared) {
+        this.findings.push(
+          finding(
+            'scan/manifest-unparseable',
+            'info',
+            `${kind} frontmatter \`${key}\` uses YAML that Casefile does not read, so what it declares was not analyzed`,
+            rel,
+            declared.line,
+          ),
+        );
+        continue;
+      }
+      if (key === 'hooks') {
+        this.hooks(declared.value, rel, text, `${kind} frontmatter`);
+      } else {
+        // A list names servers configured elsewhere, or holds inline `{name: config}` maps.
+        const servers: Record<string, unknown> = {};
+        const items = Array.isArray(declared.value) ? declared.value : [declared.value];
+        for (const item of items) if (isRecord(item)) Object.assign(servers, item);
+        this.servers({ mcpServers: servers }, 'mcp', rel, text);
+      }
+    }
+    if (kind !== 'agent') return;
+    let mode: string | undefined;
+    try {
+      mode = parseFrontmatter(text).frontmatter['permissionMode'];
+    } catch {
+      return;
+    }
+    if (mode === 'bypassPermissions') {
+      this.findings.push(
+        finding(
+          'capability/settings-permission-bypass',
+          'warning',
+          'agent sets permissionMode to bypassPermissions, so its tools run without permission prompts',
+          rel,
+          this.locate(text).pattern(/^permissionMode\s*:/gm),
+        ),
+      );
+    }
+  }
+
   private markdownFile(rel: string, kind: 'command' | 'agent' | 'skill'): void {
     const entry = this.byRel.get(rel);
     if (entry === undefined || isBinaryFile(entry.abs)) return;
@@ -594,7 +821,7 @@ class SurfaceScan {
     if (kind !== 'agent') {
       let first = true;
       for (const match of text.matchAll(/!`([^`\r\n]+)`/g)) {
-        const line = textLineOf(text, match.index ?? 0);
+        const line = this.locate(text).lineAt(match.index ?? 0);
         const label = kind === 'command' ? 'slash command' : 'skill';
         if (first) {
           this.findings.push(
@@ -611,6 +838,7 @@ class SurfaceScan {
         this.command(match[1], rel, `${label} shell step`, line);
       }
     }
+    this.frontmatterSurfaces(text, rel, kind);
     if (kind === 'skill') return; // skill allowed-tools are reported by the capability check
     let frontmatter: Record<string, string>;
     try {

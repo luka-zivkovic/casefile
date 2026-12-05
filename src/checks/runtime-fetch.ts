@@ -189,9 +189,9 @@ export function runtimeFetches(command: string | string[]): RuntimeFetch[] {
     for (let i = 0; i < segment.length; i++) {
       const word = base(segment[i]);
       const next = segment[i + 1];
-      const rest = segment.slice(i + 1);
+      // Slices are taken only where a fetching tool is found, so scanning stays linear.
       if (word === 'npx' || word === 'bunx' || word === 'pnpx') {
-        npxLike(word, rest, out);
+        npxLike(word, segment.slice(i + 1), out);
         break;
       }
       if ((word === 'pnpm' || word === 'yarn') && next === 'dlx') {
@@ -207,7 +207,7 @@ export function runtimeFetches(command: string | string[]): RuntimeFetch[] {
         break;
       }
       if (word === 'uvx') {
-        uvLike('uvx', rest, out);
+        uvLike('uvx', segment.slice(i + 1), out);
         break;
       }
       if (word === 'uv' && next === 'tool' && segment[i + 2] === 'run') {

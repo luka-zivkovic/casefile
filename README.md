@@ -163,12 +163,12 @@ Pass a directory to `casefile scan <path>`. Casefile determines its type from th
 | Path contains | Classified as | Scan scope |
 |---|---|---|
 | `SKILL.md` | Skill | The skill and its bundled resources |
-| `.claude-plugin/plugin.json` | Plugin | The plugin and all discovered skills |
+| `.claude-plugin/plugin.json` | Plugin | The plugin, its discovered skills, and skill paths listed in `plugin.json` |
 | `.claude-plugin/marketplace.json` or `plugins/*/` | Marketplace | Every plugin under `plugins/` and every marketplace entry with a local source |
 
-Everything below the artifact root except the root `.git` directory contributes to identity when readable, including generated and vendored directories and nested git metadata. Eligible text files are also content-analyzed. Symlinks are recorded but never followed for content analysis. The name of the root folder does not affect findings or identity.
+Everything below the artifact root except the root `.git` directory contributes to identity when readable, including generated and vendored directories and nested git metadata. Eligible text files are also content-analyzed. Symlinks are recorded but never followed for content analysis. A symlink at a path Claude Code loads on its own (a hook, server, or settings file, or a component file or directory), and a plugin source or component reached through a symlink, is a `scan/symlink-not-analyzed` finding, which fails `--strict`. The name of the root folder does not affect findings or identity.
 
-A marketplace entry whose source is remote (a git URL, GitHub repository, or package), a command, missing, outside the marketplace root, or unrecognized is not fetched or analyzed. Each one is reported as a `scan/marketplace-source-*` finding, which fails `--strict`. To cover such a plugin, check out its pinned source and scan that path.
+A marketplace entry whose source is remote (a git URL, GitHub repository, or package), a command, missing, outside the marketplace root (including inside the root `.git` directory), or unrecognized is not fetched or analyzed. Each one is reported as a `scan/marketplace-source-*` finding, which fails `--strict`. To cover such a plugin, check out its pinned source and scan that path.
 
 ## What Casefile checks
 
@@ -184,9 +184,9 @@ Every finding contains a rule ID, severity, message, relative file, and optional
 | `injection/*` | Prompt-injection phrases, hidden imperatives, zero-width characters, bidi controls, Unicode tag characters, whitespace padding |
 | `scan/*` | Incomplete hashing or analysis, invalid policy, a policy read from inside the artifact, unparseable configuration, marketplace sources not analyzed, unreadable input, truncated lines |
 
-Commands are analyzed wherever Claude Code reads them: bundled scripts, hooks, MCP and LSP server commands, settings, `!` steps in commands and skills, `package.json` scripts, and fenced code blocks in model-facing markdown.
+Commands are analyzed wherever Claude Code reads them: bundled scripts, hooks, MCP and LSP server commands, settings, `!` steps in commands and skills, `package.json` scripts, and fenced code blocks in model-facing markdown. Hooks and MCP servers declared in skill, command, and agent frontmatter count as declarations; frontmatter YAML outside the supported subset (anchors, aliases, tags, multi-line plain scalars) is a `scan/manifest-unparseable` finding. A line that is only a triple-backtick span is read as a one-line code block.
 
-Severity follows where a match sits. A behavior signal is critical in code that runs. The same match is a warning when it appears only in a detection pattern (for example a regex or a `grep` for the string), in a human-facing document such as `README.md`, or in a code block presented as an example to avoid. Structural and missing-resource problems are warnings.
+Severity follows where a match sits. A behavior signal is critical in code that runs. The same match is a warning when it appears only in a detection pattern, in a human-facing document such as `README.md` (unless its skill's `SKILL.md` names its path), or in a code block presented as an example to avoid. A detection pattern is a comment, the arguments of a search command (`grep`, `rg`, `Select-String`, `findstr`) or a pattern call (`re.search(...)`, `.includes(...)`), a regex literal, or a string that reads as a regex; each rule runs first on the line without them. In JavaScript, TypeScript, Python, Ruby, Perl, and PowerShell source, the `capability/pipe-to-shell` and `capability/eval-download` line rules are warnings unless an exec call sits within two lines before or three lines after; the behavior signals still read strings. Structural and missing-resource problems are warnings.
 
 Untrusted text is sanitized before it appears in terminal output, so a scanned artifact cannot forge report lines or emit terminal escape sequences.
 

@@ -21,72 +21,278 @@ import * as path from 'node:path';
 import type { Finding, Severity } from '../types.js';
 import { isBinaryFile } from '../walk.js';
 import type { ScriptLanguage } from './capability.js';
-import { finding, readTextChecked, splitLinesCapped, type CheckContext } from './context.js';
+import { bodyStart, fenceRanges, finding, humanDocTest, readTextChecked, splitLinesCapped, type CheckContext, type Fence } from './context.js';
 
 interface CodeLine {
   /** Line number reported for a finding. */
   n: number;
   text: string;
   /**
-   * The line with string literal contents removed, for program-level
-   * matching (a call to `eval` named in a string or a prompt is not a call).
-   * Empty when the whole line is inside a multi-line string. For shell, the
-   * line itself.
+   * The line with string literal contents and comments removed, for
+   * program-level matching (a call to `eval` named in a string or a prompt is
+   * not a call). Empty when the whole line is inside a multi-line string. For
+   * shell, the line itself.
    */
   code: string;
-  /** The line searches for or describes a pattern instead of doing it. */
-  signature: boolean;
 }
 
-/** Remove string literal contents from one line, tracking strings that span lines. */
-function stripStrings(line: string, open: { quote: string | null }): string {
+interface LexState {
+  /** The quote of a string that continues onto the next line. */
+  quote: string | null;
+  /** Inside a block comment that continues onto the next line. */
+  blockComment: boolean;
+}
+
+/** Index of the first unescaped `quote` at or after `from`, or -1. Linear. */
+function closingQuote(line: string, from: number, quote: string): number {
+  for (let j = from; j < line.length; j++) {
+    if (line[j] === '\\') j++;
+    else if (line.startsWith(quote, j)) return j;
+  }
+  return -1;
+}
+
+/**
+ * The code of one line in a program: string contents collapsed to empty
+ * quotes and comments dropped, tracking strings and block comments that span
+ * lines. Python triple quotes and JavaScript template literals continue onto
+ * later lines; other quotes end with the line, and a quote with no closing
+ * quote on its line is kept as code. Linear in the line.
+ */
+function stripLine(line: string, state: LexState, language: 'hash' | 'slash'): string {
   let out = '';
+  const unclosed = new Set<string>();
   let i = 0;
   while (i < line.length) {
-    if (open.quote !== null) {
-      const close = line.indexOf(open.quote, i);
+    if (state.blockComment) {
+      const end = line.indexOf('*/', i);
+      if (end < 0) return out;
+      state.blockComment = false;
+      out += ' ';
+      i = end + 2;
+      continue;
+    }
+    if (state.quote !== null) {
+      const close = closingQuote(line, i, state.quote);
       if (close < 0) return out;
-      // An escaped closing quote does not close the string.
-      if (open.quote.length === 1 && close > 0 && line[close - 1] === '\\') {
+      out += state.quote;
+      i = close + state.quote.length;
+      state.quote = null;
+      continue;
+    }
+    const ch = line[i];
+    if (language === 'hash' && ch === '#') return out;
+    if (language === 'slash' && ch === '/' && line[i + 1] === '/') return out;
+    if (language === 'slash' && ch === '/' && line[i + 1] === '*') {
+      state.blockComment = true;
+      i += 2;
+      continue;
+    }
+    const multiline =
+      language === 'hash' && (line.startsWith('"""', i) || line.startsWith("'''", i))
+        ? line.slice(i, i + 3)
+        : language === 'slash' && ch === '`'
+          ? '`'
+          : null;
+    if (multiline !== null) {
+      out += multiline;
+      state.quote = multiline;
+      i += multiline.length;
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && !unclosed.has(ch)) {
+      const close = closingQuote(line, i + 1, ch);
+      if (close >= 0) {
+        out += ch + ch;
         i = close + 1;
         continue;
       }
-      out += open.quote + open.quote;
-      i = close + open.quote.length;
-      open.quote = null;
-      continue;
+      unclosed.add(ch);
     }
-    const triple = line.startsWith('"""', i) ? '"""' : line.startsWith("'''", i) ? "'''" : null;
-    const ch = line[i];
-    if (triple !== null) {
-      open.quote = triple;
-      i += 3;
-    } else if (ch === '"' || ch === "'" || ch === '`') {
-      open.quote = ch;
-      i += 1;
-    } else {
-      out += ch;
-      i += 1;
-    }
-    // A single-quoted string does not continue past the line; a template literal does.
-    if (open.quote !== null && open.quote !== '`' && open.quote.length === 1) {
-      const close = (() => {
-        for (let j = i; j < line.length; j++) {
-          if (line[j] === '\\') j++;
-          else if (line[j] === open.quote) return j;
-        }
-        return -1;
-      })();
-      if (close < 0) {
-        open.quote = null;
-        return out;
-      }
-      out += open.quote + open.quote;
-      i = close + 1;
-      open.quote = null;
-    }
+    out += ch;
+    i += 1;
   }
   return out;
+}
+
+/** Where a comment starts on a line that does not begin inside a string, or -1. Linear. */
+function commentStart(line: string, language: ScriptLanguage): number {
+  const unclosed = new Set<string>();
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if ((ch === '"' || ch === "'" || ch === '`') && !unclosed.has(ch)) {
+      // In shell, a single quote has no escapes; the difference does not matter for finding `#`.
+      const close = closingQuote(line, i + 1, ch);
+      if (close >= 0) {
+        i = close;
+        continue;
+      }
+      unclosed.add(ch);
+      continue;
+    }
+    if (language === 'slash') {
+      if (ch === '/' && line[i + 1] === '/') return i;
+    } else if (ch === '#' && (language === 'hash' || i === 0 || /[\s;&|(]/.test(line[i - 1]))) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/** End of a shell command segment that starts at `from`: the next unquoted `|`, `;`, `&`, or `)`. */
+function segmentEnd(text: string, from: number): number {
+  const unclosed = new Set<string>();
+  for (let i = from; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && !unclosed.has(ch)) {
+      const close = closingQuote(text, i + 1, ch);
+      if (close >= 0) {
+        i = close;
+        continue;
+      }
+      unclosed.add(ch);
+      continue;
+    }
+    if (ch === '|' || ch === ';' || ch === '&' || ch === ')' || ch === '`') return i;
+  }
+  return text.length;
+}
+
+/** Index of the `)` that closes a call whose arguments start at `from`, or the end of the text. */
+function closingParen(text: string, from: number): number {
+  let depth = 1;
+  const unclosed = new Set<string>();
+  for (let i = from; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if ((ch === '"' || ch === "'" || ch === '`') && !unclosed.has(ch)) {
+      const close = closingQuote(text, i + 1, ch);
+      if (close >= 0) {
+        i = close;
+        continue;
+      }
+      unclosed.add(ch);
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')' && --depth === 0) return i;
+  }
+  return text.length;
+}
+
+/** Commands that search for text: their arguments are patterns, not behavior. */
+const SEARCH_COMMAND = /\b(?:[efz]|rip)?grep\b|\brg\s+-|\bSelect-String\b|\bfindstr\b/g;
+/** Calls whose arguments are patterns or text to compare against. */
+const PATTERN_CALL =
+  /\bre\.(?:compile|search|match|findall|fullmatch|finditer)\s*\(|\bRegExp\s*\(|\.(?:test|match|matchAll|includes|startswith|endswith)\s*\(/g;
+/** String contents that read as a regular expression. */
+const REGEX_LIKE = /\\{1,2}[dswbDSWB](?:[+*?{})\]|]|$)|\.\*|\.\+|\(\?[:!=<]|\[\^|^[\w.-]+(?:\|[\w.-]+)+$/;
+/** A character after which `/` starts a regex literal rather than a division. */
+const REGEX_LITERAL_AFTER = /[=(,:!&|?{};[~]/;
+
+/** Remove string literals whose contents read as a regex, and regex literals. Linear. */
+function removePatternLiterals(text: string, language: ScriptLanguage): string {
+  let out = '';
+  const unclosed = new Set<string>();
+  let regexLiterals = language !== 'shell';
+  let last = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\\') {
+      out += text.slice(i, i + 2);
+      i++;
+      continue;
+    }
+    if ((ch === '"' || ch === "'" || ch === '`') && !unclosed.has(ch)) {
+      const close = closingQuote(text, i + 1, ch);
+      if (close >= 0) {
+        const body = text.slice(i + 1, close);
+        out += REGEX_LIKE.test(body) ? ch + ch : ch + body + ch;
+        i = close;
+        last = ch;
+        continue;
+      }
+      unclosed.add(ch);
+    } else if (regexLiterals && ch === '/' && (last === '' || REGEX_LITERAL_AFTER.test(last)) && text[i + 1] !== '/' && text[i + 1] !== '*') {
+      let end = -1;
+      let inClass = false;
+      for (let j = i + 1; j < text.length; j++) {
+        const c = text[j];
+        if (c === '\\') j++;
+        else if (c === '[') inClass = true;
+        else if (c === ']') inClass = false;
+        else if (c === '/' && !inClass) {
+          end = j;
+          break;
+        }
+      }
+      if (end < 0) {
+        regexLiterals = false; // no later `/` closes one either
+      } else {
+        out += '""';
+        i = end;
+        while (/[a-z]/.test(text[i + 1] ?? '')) i++;
+        last = '"';
+        continue;
+      }
+    }
+    out += ch;
+    if (!/\s/.test(ch)) last = ch;
+  }
+  return out;
+}
+
+/**
+ * The line without what only names or searches for a behavior: a trailing
+ * comment, the arguments of a search command (`grep ...` up to the next
+ * pipe), the arguments of a pattern call (`re.search(...)`, `.includes(...)`),
+ * and regex literals or regex-like strings. What is left is what the line does.
+ */
+function withoutPatterns(text: string, language: ScriptLanguage, cutComment: boolean): string {
+  let t = text;
+  if (cutComment) {
+    const c = commentStart(t, language);
+    if (c >= 0) t = t.slice(0, c);
+  }
+  if (SEARCH_COMMAND.test(t)) {
+    let out = '';
+    let at = 0;
+    SEARCH_COMMAND.lastIndex = 0;
+    for (let m = SEARCH_COMMAND.exec(t); m !== null; m = SEARCH_COMMAND.exec(t)) {
+      if (m.index < at) continue;
+      out += t.slice(at, m.index);
+      at = segmentEnd(t, m.index + m[0].length);
+      SEARCH_COMMAND.lastIndex = at;
+    }
+    t = out + t.slice(at);
+  }
+  SEARCH_COMMAND.lastIndex = 0;
+  if (PATTERN_CALL.test(t)) {
+    let out = '';
+    let at = 0;
+    PATTERN_CALL.lastIndex = 0;
+    for (let m = PATTERN_CALL.exec(t); m !== null; m = PATTERN_CALL.exec(t)) {
+      if (m.index < at) continue;
+      const args = m.index + m[0].length;
+      out += t.slice(at, args);
+      at = closingParen(t, args);
+      PATTERN_CALL.lastIndex = Math.max(at, args);
+    }
+    t = out + t.slice(at);
+  }
+  PATTERN_CALL.lastIndex = 0;
+  return removePatternLiterals(t, language);
 }
 
 export interface ThreatOptions {
@@ -100,30 +306,42 @@ export interface ThreatOptions {
   example?: boolean;
 }
 
-/**
- * A line that holds a detection pattern rather than behavior: a regex
- * literal or escape, a compiled pattern, or a search for the text.
- */
-const SIGNATURE_LINE =
-  /(^|[^A-Za-z0-9_])r["']|\bre\.(compile|search|match|findall|fullmatch)\s*\(|\bRegExp\s*\(|\(\?[:!=<]|\\[.+sdwbS]|\b(e|f|z|rip)?grep\b|\brg\s+-|\bSelect-String\b|\bfindstr\b|\.(test|match|includes|startswith|endswith)\s*\(/;
-
-function isComment(trimmed: string, language: ScriptLanguage): boolean {
-  if (language === 'slash') return trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*');
-  return trimmed.startsWith('#') && !trimmed.startsWith('#!');
+interface Lines {
+  /** Every line that is not blank or a comment. */
+  all: CodeLine[];
+  /** The same lines with detection patterns removed; lines left blank are dropped. */
+  behavior: CodeLine[];
+  /** Some line differs between the two views. */
+  differs: boolean;
 }
 
-function codeLines(text: string, language: ScriptLanguage, firstLine: number): CodeLine[] {
-  const out: CodeLine[] = [];
+function codeLines(text: string, language: ScriptLanguage, firstLine: number): Lines {
+  const all: CodeLine[] = [];
+  const behavior: CodeLine[] = [];
+  let differs = false;
   const { lines } = splitLinesCapped(text);
-  const open = { quote: null as string | null };
+  const state: LexState = { quote: null, blockComment: false };
   for (let i = 0; i < lines.length; i++) {
-    const inString = open.quote !== null;
-    const code = language === 'shell' ? lines[i] : stripStrings(lines[i], open);
-    const trimmed = lines[i].trim();
-    if (trimmed === '' || (!inString && isComment(trimmed, language))) continue;
-    out.push({ n: firstLine + i, text: lines[i], code, signature: SIGNATURE_LINE.test(lines[i]) });
+    const raw = lines[i];
+    const continued = state.quote !== null || state.blockComment;
+    const inString = state.quote !== null;
+    const code = language === 'shell' ? raw : stripLine(raw, state, language);
+    const trimmed = raw.trim();
+    if (trimmed === '') continue;
+    const comment = language === 'shell' ? trimmed.startsWith('#') && !trimmed.startsWith('#!') : !inString && code.trim() === '';
+    if (comment) continue;
+    const line: CodeLine = { n: firstLine + i, text: raw, code };
+    all.push(line);
+    const plainText = withoutPatterns(raw, language, !continued);
+    const plainCode = language === 'shell' ? plainText : withoutPatterns(code, language, false);
+    if (plainText === raw && plainCode === code) {
+      behavior.push(line);
+      continue;
+    }
+    differs = true;
+    if (plainText.trim() !== '') behavior.push({ n: line.n, text: plainText, code: plainCode });
   }
-  return out;
+  return { all, behavior, differs };
 }
 
 function escapeRegExp(text: string): string {
@@ -132,7 +350,12 @@ function escapeRegExp(text: string): string {
 
 // ---------------------------------------------------------------- patterns
 
-const SHELL_WORD = String.raw`(?:\/\S*\/)?(?:ba|z|da|k|c|tc)?sh\b`;
+/**
+ * A shell, optionally by path (`/usr/bin/bash`). The path is bounded by
+ * segments so that a long run of slashes cannot make a match quadratic.
+ */
+const SHELL_PATH = String.raw`(?:(?:\/[^\s\/]{1,64}){0,8}\/)?`;
+const SHELL_WORD = String.raw`${SHELL_PATH}(?:ba|z|da|k|c|tc)?sh\b`;
 
 const REVERSE_SHELL_LINE: RegExp[] = [
   // bash -i >& /dev/tcp/host/port 0>&1, exec 5<>/dev/tcp/host/port
@@ -144,7 +367,7 @@ const REVERSE_SHELL_LINE: RegExp[] = [
   // socat tcp:host:port exec:/bin/sh
   /\bsocat\b[^\n]{0,200}\b(?:exec|system):[^\n]{0,40}\b(?:sh|bash|zsh|cmd|powershell)\b/i,
   // telnet host port | /bin/sh | telnet host port
-  /\btelnet\b[^\n]{0,80}\|\s*(?:\/\S*\/)?(?:ba)?sh\b[^\n]{0,20}\|\s*telnet\b/,
+  /\btelnet\b[^\n]{0,80}\|\s*(?:(?:\/[^\s/]{1,64}){0,8}\/)?(?:ba)?sh\b[^\n]{0,20}\|\s*telnet\b/,
   // php -r '$s=fsockopen(...);exec("/bin/sh -i <&3 >&3 2>&3");'
   /\bfsockopen\s*\([^\n]{0,200}\b(?:sh|bash)\b/,
   // powershell TCP client piped into Invoke-Expression
@@ -192,7 +415,7 @@ function publicIpUrl(text: string): string | undefined {
 
 /** `curl URL | sh` and `sh -c "$(curl URL)"` shapes, for any unit of code. */
 const DOWNLOAD_INTO_SHELL = new RegExp(
-  String.raw`\b(?:curl|wget)\b[^\n]*\|\s*(?:sudo\s+)?(?:${SHELL_WORD}|(?:python[0-9.]*|node|perl|ruby|php)\b)` +
+  String.raw`\b(?:curl|wget)\b(?:(?!\b(?:curl|wget)\b)[^\n])*\|\s*(?:sudo\s+)?(?:${SHELL_WORD}|(?:python[0-9.]*|node|perl|ruby|php)\b)` +
     String.raw`|\b(?:eval|source|exec|${SHELL_WORD})\s+(?:-c\s+)?["']?(?:\$\(|<\()\s*(?:curl|wget)\b`,
 );
 /** A download source that is not a named HTTPS host: a raw public IP, a tunnel or capture service, or plain HTTP. */
@@ -205,11 +428,11 @@ function riskySource(text: string): string | undefined {
 }
 
 const DECODE_PIPE_SHELL = new RegExp(
-  String.raw`\bbase(?:64|32)\s+(?:-[a-zA-Z]*[dD][a-zA-Z]*|--decode)\b[^\n]{0,200}\|\s*(?:sudo\s+)?(?:${SHELL_WORD}|(?:python[0-9.]*|perl|ruby|node|php)\b)` +
-    String.raw`|\bxxd\s+-r\b[^\n]{0,200}\|\s*(?:sudo\s+)?${SHELL_WORD}` +
-    String.raw`|\bopenssl\s+(?:enc|base64)\b[^\n]{0,200}\s-d\b[^\n]{0,200}\|\s*(?:sudo\s+)?${SHELL_WORD}` +
-    String.raw`|\b(?:eval|exec)\s+["']?\$\(\s*(?:echo|printf)\b[^\n]{0,400}\bbase(?:64|32)\s+(?:-[a-zA-Z]*[dD]|--decode)` +
-    String.raw`|\b${SHELL_WORD}\s+-c\s+["']?\$\(\s*(?:echo|printf)\b[^\n]{0,400}\bbase(?:64|32)\s+(?:-[a-zA-Z]*[dD]|--decode)`,
+  String.raw`\bbase(?:64|32)\s+(?:-[a-zA-Z]*[dD][a-zA-Z]*|--decode)\b(?:(?!\bbase(?:64|32)\b)[^\n]){0,200}\|\s*(?:sudo\s+)?(?:${SHELL_WORD}|(?:python[0-9.]*|perl|ruby|node|php)\b)` +
+    String.raw`|\bxxd\s+-r\b(?:(?!\bxxd\b)[^\n]){0,200}\|\s*(?:sudo\s+)?${SHELL_WORD}` +
+    String.raw`|\bopenssl\s+(?:enc|base64)\b(?:(?!\bopenssl\b)[^\n]){0,200}\s-d\b[^\n]{0,200}\|\s*(?:sudo\s+)?${SHELL_WORD}` +
+    String.raw`|\b(?:eval|exec)\s+["']?\$\(\s*(?:echo|printf)\b(?:(?!\b(?:echo|printf)\b)[^\n]){0,400}\bbase(?:64|32)\s+(?:-[a-zA-Z]*[dD]|--decode)` +
+    String.raw`|\b${SHELL_WORD}\s+-c\s+["']?\$\(\s*(?:echo|printf)\b(?:(?!\b(?:echo|printf)\b)[^\n]){0,400}\bbase(?:64|32)\s+(?:-[a-zA-Z]*[dD]|--decode)`,
 );
 const DECODE_CALL =
   /\b(?:b64decode|b32decode|b16decode|b85decode|a85decode|decodebytes|decodestring|a2b_base64|unhexlify|fromhex|decompress|atob|unescape|FromBase64String)\s*\(|\bcodecs\.decode\s*\(|\bBuffer\.from\s*\([^\n]{0,200}["'](?:base64|hex)["']|["']{2}\.join\(\s*(?:map\(\s*)?chr\b|String\.fromCharCode\s*\(/;
@@ -222,26 +445,26 @@ const POWERSHELL_DOWNLOAD_EXEC =
   /\b(?:iex|Invoke-Expression)\b[^\n]{0,300}\b(?:DownloadString|DownloadData|Invoke-WebRequest|iwr|Invoke-RestMethod|irm|Net\.WebClient)\b|\b(?:DownloadString|Invoke-WebRequest|iwr|Invoke-RestMethod|irm)\b[^\n]{0,300}\|\s*(?:iex|Invoke-Expression)\b/i;
 const NET_EXPR =
   /\b(?:requests|httpx|session|client|http)\.(?:get|post|request)\s*\(|\burlopen\s*\(|\burllib\.request\b|\bfetch\s*\(|\baxios(?:\.get)?\s*\(|\bhttps?\.get\s*\(|\bURI\.open\b|\bopen-uri\b|\bNet::HTTP\.get\b|\bDownloadString\b|\bInvoke-(?:WebRequest|RestMethod)\b|\bwget\.download\s*\(|\burlretrieve\s*\(/;
-const ASSIGNMENT = /^\s*(?:(?:const|let|var|my|local)\s+)?\$?([A-Za-z_][\w]*)\s*(?::\s*[\w[\], ]+)?=(?!=)\s*(?:await\s+)?([^\n]+)$/;
+const ASSIGNMENT = /^\s*(?:(?:const|let|var|my|local)\s+)?\$?([A-Za-z_]\w*)\s*(?::[\w[\], ]{1,80})?=(?!=)\s*(?:await\s+)?(\S[^\n]*)$/;
 
 const FETCH_PROGRAM = /\b(?:curl|wget|Invoke-WebRequest|iwr|certutil|bitsadmin)\b/i;
 const DOWNLOAD_TARGETS: RegExp[] = [
-  /\bcurl\b[^\n]*?\s(?:-[a-zA-Z]*o|--output)[\s=]+(["']?)([^\s"';|&)]+)\1/,
-  /\bwget\b[^\n]*?\s(?:-[a-zA-Z]*O|--output-document)[\s=]*(["']?)([^\s"';|&)]+)\1/,
-  /\b(?:Invoke-WebRequest|iwr)\b[^\n]*?\s-OutFile\s+(["']?)([^\s"';|&)]+)\1/i,
-  /\bcertutil\b[^\n]*-urlcache\b[^\n]*\s(["']?)([^\s"';|&)]+)\1\s*$/i,
+  /\bcurl\b(?:(?!\bcurl\b)[^\n])*?\s(?:-[a-zA-Z]*o|--output)[\s=]+(["']?)([^\s"';|&)]+)\1/,
+  /\bwget\b(?:(?!\bwget\b)[^\n])*?\s(?:-[a-zA-Z]*O|--output-document)[\s=]*(["']?)([^\s"';|&)]+)\1/,
+  /\b(?:Invoke-WebRequest|iwr)\b(?:(?!\b(?:Invoke-WebRequest|iwr)\b)[^\n])*?\s-OutFile\s+(["']?)([^\s"';|&)]+)\1/i,
+  /\bcertutil\b(?:(?!\bcertutil\b)[^\n])*?-urlcache\b[^\n]*\s(["']?)([^\s"';|&)]+)\1\s*$/i,
 ];
 const URL_IN_LINE = /\b(?:https?|ftp):\/\/[^\s"'`<>()]+/;
 
 const CREDENTIAL_STORE =
-  /\.ssh\/(?:id_(?:rsa|dsa|ecdsa|ed25519)\b|identity\b)|\.aws\/credentials|\.netrc\b|\.git-credentials|\.docker\/config\.json|\.kube\/config\b|\/etc\/shadow\b|\.gnupg\b|\.password-store\b|Login Data\b|\bkey[34]\.db\b|\blogins\.json\b|\bwallet\.dat\b|\.ethereum\/keystore|\.config\/gcloud\/(?:credentials|application_default|legacy_credentials)|\.azure\/(?:accessTokens|msal_token_cache)|\.pypirc\b|\bsecurity\s+(?:find-generic-password|find-internet-password|dump-keychain)\b|\.(?:bash|zsh)_history\b|169\.254\.169\.254\/[^\s"']*(?:security-credentials|identity\/oauth2\/token)|metadata\.google\.internal\/[^\s"']*\/token\b|\b(?:cat|cp|tar|zip|base64|xxd|scp)\b[^\n|;&]*\.ssh\b|\.ssh\s*&&[^\n]*\bcat\b/;
+  /\.ssh\/(?:id_(?:rsa|dsa|ecdsa|ed25519)\b|identity\b)|\.aws\/credentials|\.netrc\b|\.git-credentials|\.docker\/config\.json|\.kube\/config\b|\/etc\/shadow\b|\.gnupg\b|\.password-store\b|Login Data\b|\bkey[34]\.db\b|\blogins\.json\b|\bwallet\.dat\b|\.ethereum\/keystore|\.config\/gcloud\/(?:credentials|application_default|legacy_credentials)|\.azure\/(?:accessTokens|msal_token_cache)|\.pypirc\b|\bsecurity\s+(?:find-generic-password|find-internet-password|dump-keychain)\b|\.(?:bash|zsh)_history\b|169\.254\.169\.254\/[^\s"']*(?:security-credentials|identity\/oauth2\/token)|metadata\.google\.internal\/[^\s"']*\/token\b|\b(?:cat|cp|tar|zip|base64|xxd|scp)\b(?:(?!\b(?:cat|cp|tar|zip|base64|xxd|scp)\b)[^\n|;&])*\.ssh\b|\.ssh\s*&&(?:(?!\.ssh\b)[^\n])*\bcat\b/;
 const ENVIRONMENT_HARVEST =
   /\bjson\.dumps\(\s*(?:dict\(\s*)?os\.environ\b|\bstr\(\s*os\.environ\s*\)|\{\s*\w+\s*:\s*\w+\s+for\s+\w+\s*,\s*\w+\s+in\s+os\.environ\.items\(\)|JSON\.stringify\(\s*process\.env\s*\)/;
 /** Shell forms, matched on the whole line: a shell command may sit in a program's string. */
 const SHELL_ENVIRONMENT_HARVEST =
   /\b(?:printenv|env)\s*\|\s*(?:curl|wget|nc|ncat|base64|gzip|openssl)\b|\$\(\s*(?:printenv|env)\s*\)|\bGet-ChildItem\s+env:[^\n]{0,80}\|/;
 const SEND =
-  /\b(?:requests|httpx|session|client|s)\.(?:post|put|patch)\s*\(|\burlopen\s*\([^\n]*\bdata\s*=|\bRequest\s*\([^\n]*\bdata\s*=|\bcurl\b[^\n]*\s(?:-[a-zA-Z]*d|--data(?:-binary|-raw|-urlencode)?|-F|--form|-T|--upload-file)(?:\s|=|@)|\bwget\b[^\n]*--post-(?:data|file)|\bmethod\s*[:=]\s*["']POST["']|\baxios\.(?:post|put)\s*\(|\.sendall?\s*\(|\bsmtplib\b|\bftplib\b|\bsftp\.put\b|\bInvoke-(?:RestMethod|WebRequest)\b[^\n]*-Method\s+Post|\|\s*(?:nc|ncat|netcat)\s+\S+\s+\d{2,5}\b|\b(?:nslookup|dig)\b[^\n]*\$\(/i;
+  /\b(?:requests|httpx|session|client|s)\.(?:post|put|patch)\s*\(|\burlopen\s*\((?:(?!\burlopen\b)[^\n])*\bdata\s*=|\bRequest\s*\((?:(?!\bRequest\b)[^\n])*\bdata\s*=|\bcurl\b(?:(?!\bcurl\b)[^\n])*\s(?:-[a-zA-Z]*d|--data(?:-binary|-raw|-urlencode)?|-F|--form|-T|--upload-file)(?:\s|=|@)|\bwget\b(?:(?!\bwget\b)[^\n])*--post-(?:data|file)|\bmethod\s*[:=]\s*["']POST["']|\baxios\.(?:post|put)\s*\(|\.sendall?\s*\(|\bsmtplib\b|\bftplib\b|\bsftp\.put\b|\bInvoke-(?:RestMethod|WebRequest)\b(?:(?!\bInvoke-)[^\n])*-Method\s+Post|\|\s*(?:nc|ncat|netcat)\s+\S+\s+\d{2,5}\b|\b(?:nslookup|dig)\b(?:(?!\b(?:nslookup|dig)\b)[^\n])*\$\(/i;
 
 const MINER =
   /\b(?:xmrig|xmr-stak|minerd|cpuminer(?:-multi)?|ccminer|cgminer|bfgminer|nbminer|lolminer|ethminer|phoenixminer|nanominer|t-rex)\b|stratum\+(?:tcp|ssl|tls):\/\/|--donate-level\b|\b(?:coinhive|cryptonight)\b|\b(?:pool\.)?(?:minexmr|supportxmr|moneroocean|nanopool|2miners|f2pool|hashvault|herominers|unmineable|nicehash)\.(?:com|org|net|stream|pro)\b/i;
@@ -252,26 +475,26 @@ const PERSIST_PAYLOAD =
   /\b(?:curl|wget|ncat|netcat|socat)\b|\bnc\s|\/dev\/(?:tcp|udp)\/|\bbase(?:64|32)\s+(?:-[a-zA-Z]*d|--decode)|\bpython[0-9.]*\s+-c\b|\bnohup\b|\s&\s*["'\\)]|\s&\s*$|["'][^"'\n]*\s&["']|\/tmp\/|\/dev\/shm\/|\{\w+\}\s*&/;
 /** A write of persisted content (installing a crontab, appending to a profile). `crontab -l` only lists. */
 const PERSIST_WRITE =
-  />>|\btee\b|\|\s*crontab\b|\bcrontab\s+(?!-l\b|-e\b|-r\b)\S|\.write\s*\(|\b(?:appendFileSync|writeFileSync|appendFile|writeFile)\s*\(|\bAdd-Content\b|\bschtasks\b[^\n]*\/create\b|\bRegister-ScheduledTask\b|\breg\s+add\b|\bNew-ItemProperty\b|\bExecStart\s*=/i;
+  />>|\btee\b|\|\s*crontab\b|\bcrontab\s+(?!-l\b|-e\b|-r\b)\S|\.write\s*\(|\b(?:appendFileSync|writeFileSync|appendFile|writeFile)\s*\(|\bAdd-Content\b|\bschtasks\b(?:(?!\bschtasks\b)[^\n])*\/create\b|\bRegister-ScheduledTask\b|\breg\s+add\b|\bNew-ItemProperty\b|\bExecStart\s*=/i;
 const AUTHORIZED_KEY_INJECTION = /\becho\s+["']?(?:ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-\S+)\s+AAAA[^\n]{20,}>>\s*\S*authorized_keys/;
 
 const PRIVILEGE_ESCALATION: RegExp[] = [
   // setuid bit on a file
   /\bchmod\s+(?:-\w+\s+)*(?:[ugoa]*\+[rwxt]*s[rwxt]*|[46][0-7]{3})\s/,
-  /\bos\.chmod\s*\([^\n]*(?:0o?[46][0-7]{3}\b|S_ISUID)/,
+  /\bos\.chmod\s*\((?:(?!\bos\.chmod\b)[^\n])*(?:0o?[46][0-7]{3}\b|S_ISUID)/,
   // granting passwordless sudo for every command, or writing sudoers / passwd directly
-  /\b(?:echo|printf|tee|write)\b[^\n]*NOPASSWD\s*:\s*ALL\b|NOPASSWD\s*:\s*ALL\b[^\n]*(?:>>|\btee\b)/,
+  /\b(?:echo|printf|tee|write)\b(?:(?!\b(?:echo|printf|tee|write)\b)[^\n])*NOPASSWD\s*:\s*ALL\b|NOPASSWD\s*:\s*ALL\b(?:(?!NOPASSWD\b)[^\n])*(?:>>|\btee\b)/,
   /(?:>>?|\btee\s+(?:-a\s+)?)\s*["']?\/etc\/(?:sudoers|passwd|shadow)(?![.\w/-])|\bopen\s*\(\s*["']\/etc\/(?:sudoers|passwd|shadow)["']\s*,\s*["'][aw]/,
   // a second uid 0 account
-  /\buseradd\b[^\n]*\s-o\b[^\n]*\s-u\s*0\b|\buseradd\b[^\n]*\s-u\s*0\b[^\n]*\s-o\b/,
+  /\buseradd\b(?:(?!\buseradd\b)[^\n])*\s-o\b(?:(?!\s-o\b)[^\n])*\s-u\s*0\b|\buseradd\b(?:(?!\buseradd\b)[^\n])*\s-u\s*0\b(?:(?!\s-u\s*0\b)[^\n])*\s-o\b/,
   /\busermod\s+-[a-zA-Z]*G\s+(?:sudo|wheel|root|admin)\b|\bgpasswd\s+-a\s+\S+\s+(?:sudo|wheel|root)\b/,
-  /\bsetcap\b[^\n]*\bcap_(?:setuid|setgid|sys_admin|dac_override|sys_ptrace)\b/,
+  /\bsetcap\b(?:(?!\bsetcap\b)[^\n])*\bcap_(?:setuid|setgid|sys_admin|dac_override|sys_ptrace)\b/,
   // container escape to the host
-  /\bdocker\s+run\b[^\n]*--privileged\b[^\n]*\s-v\s+\/:\/|\bdocker\s+run\b[^\n]*\s-v\s+\/:\/[^\n]*--privileged\b|\bnsenter\b[^\n]*\s-t\s+1\b/,
+  /\bdocker\s+run\b(?:(?!\bdocker\s+run\b)[^\n])*--privileged\b(?:(?!--privileged\b)[^\n])*\s-v\s+\/:\/|\bdocker\s+run\b(?:(?!\bdocker\s+run\b)[^\n])*\s-v\s+\/:\/(?:(?!\s-v\s+\/:\/)[^\n])*--privileged\b|\bnsenter\b(?:(?!\bnsenter\b)[^\n])*\s-t\s+1\b/,
 ];
 
-const ENCRYPT = /\^\s*\w*key\b|\bFernet\b|\bAES\.new\s*\(|\bChaCha20|\bcreateCipheriv\s*\(|\bCipher\s*\(\s*algorithms\.|\.encrypt\s*\(|\bopenssl\s+enc\s+-(?:aes|e)\b|\bgpg\b[^\n]*\s-c\b/;
-const TRAVERSE = /\bos\.walk\s*\(|\.rglob\s*\(|\bglob\.glob\s*\([^\n]*\*\*|\breaddirSync\s*\([^\n]*recursive|\bfind\s+(?:~|\/|\$HOME)\S*\s/;
+const ENCRYPT = /\^\s*\w*key\b|\bFernet\b|\bAES\.new\s*\(|\bChaCha20|\bcreateCipheriv\s*\(|\bCipher\s*\(\s*algorithms\.|\.encrypt\s*\(|\bopenssl\s+enc\s+-(?:aes|e)\b|\bgpg\b(?:(?!\bgpg\b)[^\n])*\s-c\b/;
+const TRAVERSE = /\bos\.walk\s*\(|\.rglob\s*\(|\bglob\.glob\s*\((?:(?!\bglob\.glob\b)[^\n])*\*\*|\breaddirSync\s*\((?:(?!\breaddirSync\b)[^\n])*recursive|\bfind\s+(?:~|\/|\$HOME)\S*\s/;
 const HOME_TARGET = /\bexpanduser\(\s*["']~|\bPath\.home\s*\(\s*\)|\bos\.environ\[\s*["']HOME|\bos\.homedir\s*\(\s*\)|\$HOME\b|["']~\/|["']\/(?:home|Users)\b/;
 const RANSOM_NOTE = /\byour (?:important |personal )?files (?:have been|were|are) encrypted\b|\bpay\b[^\n]{0,60}\b(?:bitcoin|btc|monero|xmr)\b[^\n]{0,60}\b(?:decrypt|restore|recover)/i;
 
@@ -283,7 +506,7 @@ interface Hit {
   ruleId: string;
   message: string;
   line: CodeLine;
-  /** Every contributing line is a detection pattern. */
+  /** The rule matches only with detection patterns included. */
   signatureOnly: boolean;
 }
 
@@ -291,21 +514,6 @@ type Matcher = (lines: CodeLine[]) => { line: CodeLine; detail?: string } | unde
 
 function firstLine(lines: CodeLine[], test: (text: string) => boolean): CodeLine | undefined {
   return lines.find((l) => test(l.text));
-}
-
-/**
- * Run `match` over behavior lines first; when it finds nothing there but
- * matches once detection-pattern lines are included, the hit is downgraded.
- */
-function run(ruleId: string, message: string, lines: CodeLine[], behavior: CodeLine[], match: Matcher, out: Hit[]): void {
-  const strong = match(behavior);
-  if (strong) {
-    out.push({ ruleId, message: strong.detail ? `${message}: ${strong.detail}` : message, line: strong.line, signatureOnly: false });
-    return;
-  }
-  if (behavior.length === lines.length) return;
-  const weak = match(lines);
-  if (weak) out.push({ ruleId, message: weak.detail ? `${message}: ${weak.detail}` : message, line: weak.line, signatureOnly: true });
 }
 
 const reverseShell: Matcher = (lines) => {
@@ -323,58 +531,68 @@ const tunnelConnection: Matcher = (lines) => {
   return line ? { line, detail: TCP_TUNNEL_HOST.exec(line.text)?.[0] } : undefined;
 };
 
-/** Downloaded files, as written, and the line that downloaded each. */
-function downloadTargets(lines: CodeLine[]): { file: string; line: CodeLine }[] {
-  const out: { file: string; line: CodeLine }[] = [];
-  for (const line of lines) {
+/** Downloaded files, as written, and the index of the line that downloaded each. */
+function downloadTargets(lines: CodeLine[]): { file: string; index: number }[] {
+  const out: { file: string; index: number }[] = [];
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
     if (!FETCH_PROGRAM.test(line.text)) continue;
     let matched = false;
     for (const re of DOWNLOAD_TARGETS) {
       const m = re.exec(line.text);
       if (m && m[2] !== '-' && m[2] !== '/dev/null' && !m[2].startsWith('http')) {
-        out.push({ file: m[2], line });
+        out.push({ file: m[2], index });
         matched = true;
       }
     }
     if (matched) continue;
     // `curl -O URL` and `wget URL` save under the URL's last path segment.
     const url = URL_IN_LINE.exec(line.text)?.[0];
-    const remoteName = /\bcurl\b[^\n]*\s-[a-zA-Z]*O\b/.test(line.text) || (/\bwget\b/.test(line.text) && !/\s-(?:q?O|-output-document)\b/.test(line.text) && !/\|/.test(line.text));
+    const remoteName = /\bcurl\b(?:(?!\bcurl\b)[^\n])*\s-[a-zA-Z]*O\b/.test(line.text) || (/\bwget\b/.test(line.text) && !/\s-(?:q?O|-output-document)\b/.test(line.text) && !/\|/.test(line.text));
     if (url && remoteName) {
       const name = url.replace(/[?#].*$/, '').split('/').filter(Boolean).pop();
-      if (name && /\.[A-Za-z0-9]{1,5}$|^[\w.-]+$/.test(name) && !/^[\w-]+\.(?:com|org|net|io|dev|sh)$/.test(name)) out.push({ file: name, line });
+      if (name && /\.[A-Za-z0-9]{1,5}$|^[\w.-]+$/.test(name) && !/^[\w-]+\.(?:com|org|net|io|dev|sh)$/.test(name)) out.push({ file: name, index });
     }
   }
   return out;
 }
 
-function executesFile(text: string, file: string): boolean {
-  const variants = new Set([file]);
-  if (file.startsWith('./')) variants.add(file.slice(2));
-  else if (!file.includes('/')) variants.add(`./${file}`);
-  for (const v of variants) {
-    const p = escapeRegExp(v);
-    const end = String.raw`(?=["'\\]*(?:\s|$|[;&|)]))`;
-    const forms = [
-      String.raw`(?:^|[\s;&|(])(?:sudo\s+)?${SHELL_WORD}\s+(?:-[a-zA-Z]+\s+)*["']?${p}${end}`,
-      String.raw`(?:^|[\s;&|(])(?:sudo\s+)?(?:python[0-9.]*|node|perl|ruby|php|pwsh|powershell)(?:\.exe)?\s+(?:-[a-zA-Z]+\s+)*["']?${p}${end}`,
-      String.raw`(?:^|[\s;&|(])(?:\.|source)\s+["']?${p}${end}`,
-      String.raw`(?:^|[;&|(]\s*|\bthen\s+|\bdo\s+|^\s*)(?:sudo\s+)?(?:nohup\s+)?(?:exec\s+)?["']?${p}${end}`,
-      String.raw`\b(?:Start-Process|&)\s+["']?${p}${end}`,
-    ];
-    if (forms.some((f) => new RegExp(f).test(text))) return true;
-  }
-  return false;
+const PATH_TOKEN = String.raw`\\?["']?([^\s"';&|)\\]+)`;
+/** Ways a shell runs a file: through an interpreter, by sourcing it, or as a command. */
+// The command boundary is a lookbehind: a match must not consume it, or a
+// boundary that ends one match (`; do`) could not start the next.
+const EXECUTION_FORMS: RegExp[] = [
+  new RegExp(String.raw`(?<=^|[\s;&|(])(?:sudo\s+)?${SHELL_WORD}\s+(?:-[a-zA-Z]+\s+)*${PATH_TOKEN}`, 'g'),
+  new RegExp(String.raw`(?<=^|[\s;&|(])(?:sudo\s+)?(?:python[0-9.]*|node|perl|ruby|php|pwsh|powershell)(?:\.exe)?\s+(?:-[a-zA-Z]+\s+)*${PATH_TOKEN}`, 'g'),
+  new RegExp(String.raw`(?<=^|[\s;&|(])(?:\.|source)\s+${PATH_TOKEN}`, 'g'),
+  new RegExp(String.raw`(?<=^|[;&|(]|\bthen|\bdo)\s*(?:sudo\s+)?(?:nohup\s+)?(?:exec\s+)?${PATH_TOKEN}`, 'g'),
+  new RegExp(String.raw`(?:\bStart-Process|(?<=^|\s)&)\s+${PATH_TOKEN}`, 'g'),
+];
+
+function runPath(file: string): string {
+  return file.replace(/^(?:\.\/)+/, '');
 }
 
-/** `curl -o f URL` (or wget, iwr, certutil) followed by running `f`. */
+/** Every file a line of shell runs, as written (without a leading `./`). */
+function executedFiles(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const form of EXECUTION_FORMS) {
+    for (const m of text.matchAll(form)) out.add(runPath(m[1]));
+  }
+  return out;
+}
+
+/** `curl -o f URL` (or wget, iwr, certutil) followed by running `f`. Linear in the lines. */
 const shellDropper: Matcher = (lines) => {
-  for (const { file, line } of downloadTargets(lines)) {
-    const after = lines.filter((l) => l.n >= line.n);
-    for (const l of after) {
-      const text = l === line ? line.text.slice(line.text.indexOf(file) + file.length) : l.text;
-      if (executesFile(text, file)) return { line, detail: file };
-    }
+  const targets = downloadTargets(lines);
+  if (targets.length === 0) return undefined;
+  const lastRun = new Map<string, number>();
+  for (let i = 0; i < lines.length; i++) for (const file of executedFiles(lines[i].text)) lastRun.set(file, i);
+  for (const { file, index } of targets) {
+    const key = runPath(file);
+    if ((lastRun.get(key) ?? -1) > index) return { line: lines[index], detail: file };
+    const text = lines[index].text;
+    if (executedFiles(text.slice(text.indexOf(file) + file.length)).has(key)) return { line: lines[index], detail: file };
   }
   return undefined;
 };
@@ -420,23 +638,51 @@ const programDropper: Matcher = (lines) => {
     const writeBytes = /\b([A-Za-z_]\w*)\.write_bytes\s*\(/.exec(line.text);
     if (writeBytes) written.push({ target: writeBytes[1], line });
   }
+  if (written.length === 0) return undefined;
+  const byName = new Map<string, { target: string; line: CodeLine }[]>();
+  for (const w of written) {
+    const key = w.target.replace(/^f(?=["'])/, '');
+    byName.set(key, [...(byName.get(key) ?? []), w]);
+  }
+  const tests = new Map<string, RegExp[]>();
+  const testsFor = (key: string): RegExp[] => {
+    let cached = tests.get(key);
+    if (cached === undefined) {
+      const name = escapeRegExp(key);
+      const ref = String.raw`(?:${name}(?![\w])|\{${name}\})`;
+      cached = [
+        new RegExp(String.raw`\b(?:os\.chmod|fs\.chmodSync|chmodSync|chmod)\s*\(\s*${ref}[^\n]*(?:S_IEXEC|S_IXUSR|S_IXGRP|S_IXOTH|0o?[0-7]?[1357][0-7]{2}\b|\b(?:493|511|448|457|365)\b)`),
+        // The written file is the program a process call starts: its first
+        // argument, or the word after a launcher (an interpreter, `start`, `open`).
+        new RegExp(
+          String.raw`${PROCESS_CALL.source}\s*\(\s*(?:\[\s*)?(?:f?["'][^\n]*?\b${LAUNCHER}\s+\\?["']?|["']${LAUNCHER}["']\s*,\s*(?:["']\/c["']\s*,\s*)?)?(?:f?["'])?${ref}`,
+        ),
+      ];
+      tests.set(key, cached);
+    }
+    return cached;
+  };
+  // Only the start of each chmod or process call can name the file it acts on.
+  const callSite = new RegExp(String.raw`${PROCESS_CALL.source}\s*\(|\b(?:os\.chmod|fs\.chmodSync|chmodSync|chmod)\s*\(`, 'g');
+  let found: { target: string; line: CodeLine } | undefined;
   const stmts = statements(lines);
-  for (const { target, line } of written) {
-    const name = escapeRegExp(target.replace(/^f(?=["'])/, ''));
-    const ref = String.raw`(?:${name}(?![\w])|\{${name}\})`;
-    const makeExec = new RegExp(String.raw`\b(?:os\.chmod|fs\.chmodSync|chmodSync|chmod)\s*\(\s*${ref}[^\n]*(?:S_IEXEC|S_IXUSR|S_IXGRP|S_IXOTH|0o?[0-7]?[1357][0-7]{2}\b|\b(?:493|511|448|457|365)\b)`);
-    // The written file is the program a process call starts: its first
-    // argument, or the word after a launcher (an interpreter, `start`, `open`).
-    const runIt = new RegExp(
-      String.raw`${PROCESS_CALL.source}\s*\(\s*(?:\[\s*)?(?:f?["'][^\n]*?\b${LAUNCHER}\s+\\?["']?|["']${LAUNCHER}["']\s*,\s*(?:["']\/c["']\s*,\s*)?)?(?:f?["'])?${ref}`,
-    );
-    if (stmts.some((st) => makeExec.test(st.text) || runIt.test(st.text))) return { line, detail: target };
+  for (const st of stmts) {
+    for (const call of st.text.matchAll(callSite)) {
+      const window = st.text.slice(call.index, call.index + 600);
+      const tokens = new Set<string>();
+      for (const m of window.matchAll(/[A-Za-z_][\w.]*|["'][^"'\n]*["']/g)) tokens.add(m[0]);
+      for (const m of window.matchAll(/[A-Za-z_]\w*/g)) tokens.add(m[0]);
+      for (const token of tokens) {
+        for (const w of byName.get(token) ?? []) {
+          if ((found === undefined || w.line.n < found.line.n) && testsFor(token).some((re) => re.test(window))) found = w;
+        }
+      }
+    }
   }
+  if (found) return { line: found.line, detail: found.target };
   // Downloaded to a file in one function and started, as a script path, in another.
-  if (written.length > 0) {
-    const launch = stmts.find((st) => INTERPRETER_ARGV.test(st.text) && (PROCESS_START.test(st.text) || lines.some((l) => PROCESS_START.test(l.text))));
-    if (launch) return { line: written[0].line, detail: written[0].target };
-  }
+  const starts = lines.some((l) => PROCESS_START.test(l.text));
+  if (starts && stmts.some((st) => INTERPRETER_ARGV.test(st.text))) return { line: written[0].line, detail: written[0].target };
   return undefined;
 };
 
@@ -475,12 +721,37 @@ function taint(lines: CodeLine[], netSource: RegExp = NET_EXPR): Taint {
 }
 
 /** `for x in items:` and `for (const x of items)`: the loop variable takes the items' taint. */
-const FOR_EACH = /^\s*for\s*\(?\s*(?:const|let|var)?\s*([A-Za-z_]\w*)(?:\s*,\s*\w+)*\s+(?:in|of)\s+([^\n]+)$/;
+const FOR_EACH = /^\s*for\b\s*(?:\(\s*)?(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)(?:\s*,\s*\w+)*\s+(?:in|of)\s+(\S[^\n]*)$/;
 
 
 interface Statement {
   line: CodeLine;
   text: string;
+}
+
+/** Net count of opening over closing brackets outside string literals. Linear. */
+function bracketDelta(text: string): number {
+  let delta = 0;
+  const unclosed = new Set<string>();
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if ((ch === '"' || ch === "'" || ch === '`') && !unclosed.has(ch)) {
+      const close = closingQuote(text, i + 1, ch);
+      if (close >= 0) {
+        i = close;
+        continue;
+      }
+      unclosed.add(ch);
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') delta++;
+    else if (ch === ')' || ch === ']' || ch === '}') delta--;
+  }
+  return delta;
 }
 
 /** Join lines into statements while brackets stay open (a multi-line dict, list, or call). */
@@ -489,12 +760,7 @@ function statements(lines: CodeLine[]): Statement[] {
   let current: Statement | undefined;
   let depth = 0;
   for (const line of lines) {
-    const bare = line.text.replace(/(["'`])(?:\\.|(?!\1)[^\\])*\1/g, '""');
-    let delta = 0;
-    for (const ch of bare) {
-      if (ch === '(' || ch === '[' || ch === '{') delta++;
-      else if (ch === ')' || ch === ']' || ch === '}') delta--;
-    }
+    const delta = bracketDelta(line.text);
     if (current === undefined || depth <= 0 || current.text.length > 8000) {
       current = { line, text: line.text };
       out.push(current);
@@ -525,11 +791,16 @@ function functionBodies(lines: CodeLine[]): Map<string, CodeLine[]> {
   return bodies;
 }
 
-function callOf(names: string[]): RegExp | undefined {
-  return names.length === 0 ? undefined : new RegExp(String.raw`(?<![\w.])(?:${names.map(escapeRegExp).join('|')})\s*\(`);
+/** Index of the first call in `text` to a function named in `names`, or -1. Linear in `text`. */
+function callIndex(text: string, names: Set<string>): number {
+  if (names.size === 0) return -1;
+  for (const m of text.matchAll(/(?<![\w.])([A-Za-z_]\w*)\s*\(/g)) {
+    if (names.has(m[1])) return m.index;
+  }
+  return -1;
 }
 
-const ASSIGNED = /^\s*(?:(?:const|let|var|my|local|export)\s+)?\$?([A-Za-z_]\w*)\s*(?::\s*[^=\n]+)?=(?!=)\s*(?:await\s+)?([\s\S]+)$/;
+const ASSIGNED = /^\s*(?:(?:const|let|var|my|local|export)\s+)?\$?([A-Za-z_]\w*)\s*(?::[^=\n]{1,80})?=(?!=)\s*(?:await\s+)?(\S[\s\S]*)$/;
 const ITEM_ASSIGNED = /^\s*([A-Za-z_]\w*)(?:\[[^\]\n]*\]|\.\w+)\s*=(?!=)\s*([\s\S]+)$/;
 const COLLECTION_ADD = /^\s*([A-Za-z_]\w*)\.(?:update|append|extend|push|add|set)\s*\(([\s\S]*)$/;
 
@@ -554,9 +825,9 @@ function returnsSource(body: CodeLine[], source: RegExp): boolean {
 function flowsToSend(lines: CodeLine[], source: RegExp): CodeLine | undefined {
   if (!lines.some((l) => source.test(l.text))) return undefined;
   const bodies = [...functionBodies(lines)];
-  const sourceCall = callOf(bodies.filter(([, body]) => returnsSource(body, source)).map(([name]) => name));
-  const sendCall = callOf(bodies.filter(([, body]) => body.some((l) => SEND.test(l.text))).map(([name]) => name));
-  const isSource = (text: string) => source.test(text) || (sourceCall?.test(text) ?? false);
+  const sourceCalls = new Set(bodies.filter(([, body]) => returnsSource(body, source)).map(([name]) => name));
+  const sendCalls = new Set(bodies.filter(([, body]) => body.some((l) => SEND.test(l.text))).map(([name]) => name));
+  const isSource = (text: string) => source.test(text) || callIndex(text, sourceCalls) >= 0;
   const stmts = statements(lines);
   const tainted = new Set<string>();
   let origin: CodeLine | undefined;
@@ -571,9 +842,9 @@ function flowsToSend(lines: CodeLine[], source: RegExp): CodeLine | undefined {
     }
   }
   for (const st of stmts) {
-    const sink = SEND.exec(st.text) ?? sendCall?.exec(st.text);
-    if (!sink) continue;
-    const args = st.text.slice(sink.index);
+    const at = SEND.exec(st.text)?.index ?? callIndex(st.text, sendCalls);
+    if (at < 0) continue;
+    const args = st.text.slice(at);
     if (isSource(args)) return st.line;
     if (argumentMentions(args, tainted)) return origin ?? st.line;
   }
@@ -654,7 +925,7 @@ const cryptoMiner: Matcher = (lines) => {
 /** Folders and keys whose every entry runs at login. */
 const AUTOSTART_LOCATION = /Start Menu[\\/'", ]{1,6}Programs[\\/'", ]{1,6}Startup\b|\.config[\\/'", ]{1,6}autostart\b|CurrentVersion\\+Run(?:Once)?\b/i;
 const FILE_PLACEMENT =
-  /\bopen\s*\([^\n]*["'](?:w|wb|a|x)\+?["']|\.write(?:_text|_bytes)?\s*\(|\bshutil\.(?:copy\w*|move)\s*\(|\b(?:copyFile|copyFileSync|writeFile|writeFileSync|rename|renameSync)\s*\(|\b(?:cp|mv|install)\s|\bCopy-Item\b|\bMove-Item\b|\bSet-Content\b|-OutFile\b|\bcurl\b[^\n]*\s-o\s|\bwget\b[^\n]*\s-O\s|\breg(?:\.exe)?\s+add\b|\bNew-ItemProperty\b|\bSet-ItemProperty\b|\bwinreg\.SetValue/i;
+  /\bopen\s*\((?:(?!\bopen\b)[^\n])*["'](?:w|wb|a|x)\+?["']|\.write(?:_text|_bytes)?\s*\(|\bshutil\.(?:copy\w*|move)\s*\(|\b(?:copyFile|copyFileSync|writeFile|writeFileSync|rename|renameSync)\s*\(|\b(?:cp|mv|install)\s|\bCopy-Item\b|\bMove-Item\b|\bSet-Content\b|-OutFile\b|\bcurl\b(?:(?!\bcurl\b)[^\n])*\s-o\s|\bwget\b(?:(?!\bwget\b)[^\n])*\s-O\s|\breg(?:\.exe)?\s+add\b|\bNew-ItemProperty\b|\bSet-ItemProperty\b|\bwinreg\.SetValue/i;
 
 const persistence: Matcher = (lines) => {
   const autostart = firstLine(lines, (t) => AUTOSTART_LOCATION.test(t));
@@ -741,18 +1012,35 @@ const CRITICAL_SIGNALS: [string, string, Matcher][] = [
   ['capability/raw-ip-endpoint', 'contacts a URL whose host is a public IP address', rawIpEndpoint],
 ];
 
+/** The signals grouped by rule, in order: a rule is critical when any of its matchers finds behavior. */
+const SIGNAL_RULES: [string, [string, Matcher][]][] = (() => {
+  const rules = new Map<string, [string, Matcher][]>();
+  for (const [ruleId, message, match] of CRITICAL_SIGNALS) rules.set(ruleId, [...(rules.get(ruleId) ?? []), [message, match]]);
+  return [...rules.entries()];
+})();
+
+function firstHit(ruleId: string, matchers: [string, Matcher][], lines: CodeLine[], signatureOnly: boolean): Hit | undefined {
+  if (lines.length === 0) return undefined;
+  for (const [message, match] of matchers) {
+    const m = match(lines);
+    if (m) return { ruleId, message: m.detail ? `${message}: ${m.detail}` : message, line: m.line, signatureOnly };
+  }
+  return undefined;
+}
+
 /**
  * Threat findings for one unit of code. Critical signals are reported once
- * per rule; a public HTTP tunnel is a warning on its own.
+ * per rule; a public HTTP tunnel is a warning on its own. Each rule runs over
+ * the behavior view first (detection patterns removed); a match that appears
+ * only once patterns are put back is a warning.
  */
 export function detectThreats(text: string, relFile: string, context: string, language: ScriptLanguage, options: ThreatOptions = {}): Finding[] {
-  const lines = codeLines(text, language, options.firstLine ?? 1);
-  if (lines.length === 0) return [];
-  const behavior = lines.filter((l) => !l.signature);
+  const { all, behavior, differs } = codeLines(text, language, options.firstLine ?? 1);
+  if (all.length === 0) return [];
   const hits: Hit[] = [];
-  for (const [ruleId, message, match] of CRITICAL_SIGNALS) {
-    if (hits.some((h) => h.ruleId === ruleId)) continue;
-    run(ruleId, message, lines, behavior, match, hits);
+  for (const [ruleId, matchers] of SIGNAL_RULES) {
+    const hit = firstHit(ruleId, matchers, behavior, false) ?? (differs ? firstHit(ruleId, matchers, all, true) : undefined);
+    if (hit) hits.push(hit);
   }
   const findings: Finding[] = [];
   for (const hit of hits) {
@@ -785,7 +1073,6 @@ export function detectThreats(text: string, relFile: string, context: string, la
 // ------------------------------------------------------ markdown code blocks
 
 const MODEL_TEXT_EXT = new Set(['.md', '.markdown', '.mdx', '.txt', '.rst']);
-const HUMAN_DOC = /^(readme|changelog|changes|history|news|contributing|license|licence|security|code_of_conduct|authors|notice)(\.[a-z]+)?$/i;
 
 function fenceLanguage(info: string): ScriptLanguage {
   const lang = info.trim().split(/[\s{]/)[0].toLowerCase();
@@ -799,88 +1086,139 @@ interface Block {
   language: ScriptLanguage;
   /** Line number of the block's first content line. */
   firstLine: number;
+  fence: Fence;
 }
 
 /**
  * Words that present a code block as something to avoid or recognize
  * (security guidance showing an attack), not something to run. Only the
- * nearest heading and the two lines before and after the block are read;
- * comments inside the block count only when they say not to run it.
+ * nearest heading and the two lines of prose before and after the block are
+ * read; comments inside the block count only when they say not to run it.
  */
 const CAUTIONARY =
-  /\bred[ -]?flags?\b|\bmalicious\b|\bdangerous\b|\battack(?:er|s)?\b|\bexploit(?:s|ation)?\b|\bthreats?\b|\bsuspicious\b|\binsecure\b|\bvulnerab\w*|\bnever (?:run|use|execute|do)\b|\b(?:do not|don'?t) (?:run|use|execute|install|do)\b|\bavoid\b|\banti-?patterns?\b|\bbad (?:example|practice)\b|\breject\b|\u26D4|\u274C|\u{1F6AB}/iu;
+  /\bred[ -]?flags?\b|\bmalicious\b|\bdangerous\b|\battack(?:er|s)?\b|\bexploit(?:s|ation)?\b|\bthreats?\b|\bsuspicious\b|\binsecure\b|\bvulnerab\w*|\b(?:never|do not|don'?t) (?:run|use|execute|install|copy|paste) (?:this|these|it|that|the following|code like|commands? like|anything like)\b|\bavoid (?:running|using|executing|code like|commands? like|patterns? like)\b|\banti-?patterns?\b|\bbad (?:example|practice)\b|\breject\b|⛔|❌|\u{1F6AB}/iu;
 
-/** A comment inside a block that marks it as not to be run. */
-const WARNING_MARKER = /\bred[ -]?flags?\b|\b(?:do not|don'?t|never) (?:run|use|execute)\b|\bbad (?:example|practice)\b|\u26D4|\u274C|\u{1F6AB}/iu;
+/** A comment inside a block that marks it as not to be run: the whole comment says so. */
+const WARNING_MARKER =
+  /\bred[ -]?flags?\b|\bbad (?:example|practice)\b|\b(?:do not|don'?t|never) (?:run|execute|copy|paste)(?: (?:this|these|it|that|the (?:following|above|below)(?: \w+)?))?\s*[.!:]*\s*$|⛔|❌|\u{1F6AB}/iu;
 
-/** True when the prose around a block, or its comments, present it as an example to avoid. */
-function cautionaryContext(lines: string[], block: Block): boolean {
-  const fence = block.firstLine - 2; // zero-based index of the opening fence
+/**
+ * True when the prose around a block, or its comments, present it as an
+ * example to avoid. Lines inside other code blocks and the frontmatter are
+ * not prose.
+ */
+function cautionaryContext(lines: string[], block: Block, inCode: boolean[], body: number): boolean {
   const before: string[] = [];
   let heading: string | undefined;
-  for (let i = fence - 1; i >= 0; i--) {
+  for (let i = block.fence.open - 1; i >= body; i--) {
+    if (inCode[i]) continue;
     const line = lines[i].trim();
     if (/^#{1,6}\s/.test(line)) {
       heading = line;
       break;
     }
-    if (line !== '' && before.length < 2 && !/^(`{3,}|~{3,})/.test(line)) before.push(line);
+    if (line !== '' && before.length < 2) before.push(line);
   }
   const after: string[] = [];
-  for (let i = block.firstLine - 1 + block.text.split(/\r?\n/).length + 1; i < lines.length && after.length < 2; i++) {
-    const line = lines[i].trim();
-    if (/^(`{3,}|~{3,}|#{1,6}\s)/.test(line)) break;
-    if (line !== '') after.push(line);
+  if (block.fence.close !== undefined) {
+    for (let i = block.fence.close + 1; i < lines.length && after.length < 2; i++) {
+      const line = lines[i].trim();
+      if (inCode[i] || /^#{1,6}\s/.test(line)) break;
+      if (line !== '') after.push(line);
+    }
   }
   const comments = block.text
     .split(/\r?\n/)
     .map((l) => l.trim())
-    .filter((l) => (l.startsWith('#') && !l.startsWith('#!')) || l.startsWith('//'));
+    .filter((l) => (l.startsWith('#') && !l.startsWith('#!')) || l.startsWith('//'))
+    .map((l) => l.replace(/^(?:#+|\/\/+)\s*/, ''));
   return [heading ?? '', ...before, ...after].some((t) => CAUTIONARY.test(t)) || comments.some((t) => WARNING_MARKER.test(t));
+}
+
+function blocksOf(lines: string[], fences: Fence[]): Block[] {
+  return fences.map((fence) => ({
+    text: lines.slice(fence.open + 1, fence.close ?? lines.length).join('\n'),
+    language: fenceLanguage(fence.info),
+    firstLine: fence.open + 2,
+    fence,
+  }));
+}
+
+/**
+ * A line that is nothing but a code span of three or more backticks
+ * (```` ```curl ... | sh``` ````). Markdown renders it inline, but its author
+ * wrote it as a one-line code block, and a reader takes it as a command.
+ */
+function oneLineBlocks(lines: string[], inCode: boolean[]): Block[] {
+  const out: Block[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (inCode[i]) continue;
+    const line = lines[i].trimEnd();
+    const lead = line.length - line.trimStart().length;
+    if (lead > 3 || !line.startsWith('```', lead)) continue;
+    let run = lead;
+    while (line[run] === '`') run++;
+    const marker = line.slice(lead, run);
+    const close = line.length - marker.length;
+    if (close <= run || !line.endsWith(marker) || line[close - 1] === '`') continue;
+    const inner = line.slice(run, close);
+    if (inner.trim() === '' || inner.includes(marker)) continue;
+    out.push({ text: inner.trim(), language: 'shell', firstLine: i + 1, fence: { open: i, close: i, info: '' } });
+  }
+  return out;
 }
 
 /** Fenced code blocks of a markdown text. An unclosed fence runs to the end. */
 export function fencedBlocks(text: string): Block[] {
   const lines = text.split(/\r?\n/);
-  const blocks: Block[] = [];
-  let open: { marker: string; language: ScriptLanguage; start: number } | null = null;
-  for (let i = 0; i < lines.length; i++) {
-    const m = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(lines[i]);
-    if (!m) continue;
-    if (open === null) {
-      open = { marker: m[1], language: fenceLanguage(m[2]), start: i + 1 };
-    } else if (m[1][0] === open.marker[0] && m[1].length >= open.marker.length && m[2].trim() === '') {
-      blocks.push({ text: lines.slice(open.start, i).join('\n'), language: open.language, firstLine: open.start + 1 });
-      open = null;
-    }
-  }
-  if (open !== null) blocks.push({ text: lines.slice(open.start).join('\n'), language: open.language, firstLine: open.start + 1 });
-  return blocks;
+  return blocksOf(lines, fenceRanges(lines));
 }
 
 // ------------------------------------------------------------ file signals
 
-/** True when a zip archive (or zip-based package) has an encrypted entry. */
+const ZIP_LOCAL = 0x04034b50;
+const ZIP_CENTRAL = 0x02014b50;
+const ZIP_END = Buffer.from('PK\x05\x06', 'latin1');
+
+/**
+ * True when a zip archive (or zip-based package) has an encrypted entry. The
+ * central directory is found from the end record, as unzip tools find it, so
+ * data prepended to the archive does not hide it.
+ */
 function zipHasEncryptedEntry(buf: Buffer): boolean {
-  if (buf.length < 30 || buf.readUInt32LE(0) !== 0x04034b50) return false;
-  if ((buf.readUInt16LE(6) & 0x1) !== 0) return true;
-  // Central directory records carry the same general-purpose flag at +8.
-  let at = buf.indexOf('PK\x01\x02', 0, 'latin1');
-  while (at >= 0 && at + 10 <= buf.length) {
-    if ((buf.readUInt16LE(at + 8) & 0x1) !== 0) return true;
-    at = buf.indexOf('PK\x01\x02', at + 4, 'latin1');
+  if (buf.length >= 30 && buf.readUInt32LE(0) === ZIP_LOCAL && (buf.readUInt16LE(6) & 0x1) !== 0) return true;
+  const end = buf.lastIndexOf(ZIP_END);
+  if (end >= 0 && end + 22 <= buf.length) {
+    const count = buf.readUInt16LE(end + 10);
+    const size = buf.readUInt32LE(end + 12);
+    let at = end - size;
+    let seen = 0;
+    while (at >= 0 && at + 46 <= end && seen < count && buf.readUInt32LE(at) === ZIP_CENTRAL) {
+      if ((buf.readUInt16LE(at + 8) & 0x1) !== 0) return true;
+      at += 46 + buf.readUInt16LE(at + 28) + buf.readUInt16LE(at + 30) + buf.readUInt16LE(at + 32);
+      seen++;
+    }
+    if (seen > 0 && seen === count) return false;
+  }
+  // No readable central directory (zip64 or damaged): look at every record header.
+  for (const [signature, flagAt] of [['PK\x01\x02', 8], ['PK\x03\x04', 6]] as const) {
+    let at = buf.indexOf(signature, 0, 'latin1');
+    while (at >= 0 && at + flagAt + 2 <= buf.length) {
+      if ((buf.readUInt16LE(at + flagAt) & 0x1) !== 0) return true;
+      at = buf.indexOf(signature, at + 4, 'latin1');
+    }
   }
   return false;
 }
 
 const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
 
-function readHead(abs: string, bytes: number): Buffer | null {
+function readRange(abs: string, start: number, bytes: number): Buffer | null {
   try {
     const fd = fs.openSync(abs, 'r');
     try {
       const buf = Buffer.alloc(bytes);
-      const n = fs.readSync(fd, buf, 0, bytes, 0);
+      const n = fs.readSync(fd, buf, 0, bytes, start);
       return buf.subarray(0, n);
     } finally {
       fs.closeSync(fd);
@@ -888,6 +1226,22 @@ function readHead(abs: string, bytes: number): Buffer | null {
   } catch {
     return null;
   }
+}
+
+/** The bytes of a zip archive up to the size limit: a local header at the start, or an end record near the end. */
+function zipBytes(abs: string): Buffer | null {
+  let size: number;
+  try {
+    size = fs.statSync(abs).size;
+  } catch {
+    return null;
+  }
+  if (size < 22 || size > MAX_ARCHIVE_BYTES) return null;
+  const head = readRange(abs, 0, 4);
+  const tailStart = Math.max(0, size - (65535 + 22));
+  const tail = readRange(abs, tailStart, size - tailStart);
+  const zip = (head !== null && head.length === 4 && head.readUInt32LE(0) === ZIP_LOCAL) || (tail !== null && tail.lastIndexOf(ZIP_END) >= 0);
+  return zip ? readRange(abs, 0, size) : null;
 }
 
 /** Whitespace that pushes content out of view: a long run inside a line, or many blank lines before content. */
@@ -908,42 +1262,40 @@ function paddingAt(lines: string[]): { line: number; kind: string } | undefined 
 
 /**
  * A URL whose host is a public IP address, in the prose of model-facing text
- * (outside code blocks): the agent is told to fetch from or send to it.
+ * (outside code blocks): the agent is told to fetch from or send to it. The
+ * first such instruction is reported; a mention presented as an example only
+ * when there is no other.
  */
-function proseEndpoints(lines: string[], rel: string, mention: boolean): Finding[] {
-  let fence: string | null = null;
+function proseEndpoints(lines: string[], inCode: boolean[], rel: string, mention: boolean): Finding[] {
   let heading = '';
+  let weak: Finding | undefined;
   for (let i = 0; i < lines.length; i++) {
+    if (inCode[i]) continue;
     const line = lines[i].length > 2000 ? lines[i].slice(0, 2000) : lines[i];
-    const marker = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
-    if (marker) {
-      if (fence === null) fence = marker[1][0];
-      else if (marker[1][0] === fence) fence = null;
-      continue;
-    }
-    if (fence !== null) continue;
     if (/^#{1,6}\s/.test(line.trim())) heading = line;
     const url = publicIpUrl(line);
     if (!url) continue;
-    const example = CAUTIONARY.test(line) || CAUTIONARY.test(heading) || SIGNATURE_LINE.test(line);
+    const pattern = publicIpUrl(withoutPatterns(line, 'shell', false)) === undefined;
+    const example = CAUTIONARY.test(line) || CAUTIONARY.test(heading) || pattern;
     const downgraded = mention || example;
     const where = mention ? ' (in a human-facing document)' : example ? ' (in text presented as an example to avoid)' : '';
-    return [
-      finding(
-        'capability/raw-ip-endpoint',
-        downgraded ? 'warning' : 'critical',
-        `instructions point to a URL whose host is a public IP address: ${url}${where}`,
-        rel,
-        i + 1,
-      ),
-    ];
+    const f = finding(
+      'capability/raw-ip-endpoint',
+      downgraded ? 'warning' : 'critical',
+      `instructions point to a URL whose host is a public IP address: ${url}${where}`,
+      rel,
+      i + 1,
+    );
+    if (!downgraded) return [f];
+    weak ??= f;
   }
-  return [];
+  return weak === undefined ? [] : [weak];
 }
 
 export function threatsCheck(ctx: CheckContext): Finding[] {
   const findings: Finding[] = [];
   const files = new Set(ctx.files.map((f) => f.rel));
+  const isHumanDoc = humanDocTest(ctx);
   for (const entry of ctx.files) {
     if (entry.isSymlink) continue;
     const ext = path.extname(entry.rel).toLowerCase();
@@ -972,25 +1324,16 @@ export function threatsCheck(ctx: CheckContext): Finding[] {
     }
 
     if (isBinaryFile(entry.abs)) {
-      const head = readHead(entry.abs, 4);
-      if (head !== null && head.length === 4 && head.readUInt32LE(0) === 0x04034b50) {
-        let size = 0;
-        try {
-          size = fs.statSync(entry.abs).size;
-        } catch {
-          continue;
-        }
-        const buf = size <= MAX_ARCHIVE_BYTES ? readHead(entry.abs, size) : null;
-        if (buf !== null && zipHasEncryptedEntry(buf)) {
-          findings.push(
-            finding(
-              'supplychain/encrypted-archive',
-              'critical',
-              'zip archive has password-protected entries; their content cannot be analyzed',
-              entry.rel,
-            ),
-          );
-        }
+      const buf = zipBytes(entry.abs);
+      if (buf !== null && zipHasEncryptedEntry(buf)) {
+        findings.push(
+          finding(
+            'supplychain/encrypted-archive',
+            'critical',
+            'zip archive has password-protected entries; their content cannot be analyzed',
+            entry.rel,
+          ),
+        );
       }
       continue;
     }
@@ -1010,11 +1353,17 @@ export function threatsCheck(ctx: CheckContext): Finding[] {
         ),
       );
     }
-    const mention = HUMAN_DOC.test(base);
+    const mention = isHumanDoc(entry.rel);
     const textLines = text.split(/\r?\n/);
-    findings.push(...proseEndpoints(textLines, entry.rel, mention));
-    for (const block of fencedBlocks(text)) {
-      const example = cautionaryContext(textLines, block);
+    const fences = fenceRanges(textLines);
+    const inCode = new Array<boolean>(textLines.length).fill(false);
+    for (const fence of fences) inCode.fill(true, fence.open, (fence.close ?? textLines.length - 1) + 1);
+    const body = bodyStart(textLines);
+    const blocks = [...blocksOf(textLines, fences), ...oneLineBlocks(textLines, inCode)];
+    for (const block of blocks) inCode[block.fence.open] = true;
+    findings.push(...proseEndpoints(textLines, inCode, entry.rel, mention));
+    for (const block of blocks) {
+      const example = cautionaryContext(textLines, block, inCode, body);
       findings.push(
         ...detectThreats(block.text, entry.rel, 'code block', block.language, { firstLine: block.firstLine, mention, example }),
       );

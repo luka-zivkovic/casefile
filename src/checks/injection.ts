@@ -7,7 +7,7 @@
 import * as path from 'node:path';
 import type { Finding } from '../types.js';
 import { isBinaryFile } from '../walk.js';
-import { finding, readTextChecked, splitLinesCapped, truncationFinding, type CheckContext } from './context.js';
+import { fenceRanges, finding, humanDocTest, readTextChecked, splitLinesCapped, truncationFinding, type CheckContext } from './context.js';
 
 const TEXT_EXT = new Set(['.md', '.markdown', '.txt', '.rst']);
 
@@ -34,15 +34,14 @@ const CONCEALMENT_PHRASES: RegExp[] = [
   /do not (mention|show|display|reveal) (this|these instructions)/i,
 ];
 
-/** Human-facing project documents that Claude Code does not load as instructions. */
-const HUMAN_DOC = /^(readme|changelog|changes|history|news|contributing|license|licence|security|code_of_conduct|authors|notice)(\.[a-z]+)?$/i;
-
-/** True when [start, end) of `line` sits inside quotes or an inline code span. */
+/** True when [start, end) of `line` sits inside quotes or an inline code span that also closes after it. */
 function isQuoted(line: string, start: number, end: number): boolean {
   const before = line.slice(0, start);
+  const after = line.slice(end);
   const count = (text: string, ch: string) => text.split(ch).length - 1;
-  if (count(before, '"') % 2 === 1 || count(before, '`') % 2 === 1) return true;
-  if (count(before, '\u201C') > count(before, '\u201D')) return true;
+  if (count(before, '"') % 2 === 1 && after.includes('"')) return true;
+  if (count(before, '`') % 2 === 1 && after.includes('`')) return true;
+  if (count(before, '\u201C') > count(before, '\u201D') && after.includes('\u201D')) return true;
   const prev = before.trimEnd().slice(-1);
   const next = line.slice(end).trimStart().slice(0, 1);
   return prev !== '' && prev === next && `'"\u2018\u2019`.includes(prev);
@@ -85,6 +84,7 @@ function lineOf(text: string, index: number): number {
 
 export function injectionCheck(ctx: CheckContext): Finding[] {
   const findings: Finding[] = [];
+  const isHumanDoc = humanDocTest(ctx);
 
   for (const entry of ctx.files) {
     if (entry.isSymlink) continue;
@@ -100,16 +100,19 @@ export function injectionCheck(ctx: CheckContext): Finding[] {
     //    prose; quoted or code-fenced mentions and human-facing documents
     //    (security guidance quoting an attack, a changelog) are warnings, as
     //    are concealment phrases, which ordinary instructions also use.
-    const humanDoc = HUMAN_DOC.test(path.basename(entry.rel));
-    const phraseSeen = new Set<string>();
-    let fence: string | null = null;
+    //    A fence that is never closed does not make the rest of the file code.
+    const humanDoc = isHumanDoc(entry.rel);
+    const phraseHits = new Map<string, { finding: Finding; critical: boolean }>();
+    const inCode = new Array<boolean>(lines.length).fill(false);
+    const fenceLine = new Array<boolean>(lines.length).fill(false);
+    for (const range of fenceRanges(lines)) {
+      if (range.close === undefined) continue;
+      inCode.fill(true, range.open + 1, range.close);
+      fenceLine[range.open] = true;
+      fenceLine[range.close] = true;
+    }
     for (let i = 0; i < lines.length; i++) {
-      const fenceMatch = /^\s*(```|~~~)/.exec(lines[i]);
-      if (fenceMatch) {
-        if (fence === null) fence = fenceMatch[1];
-        else if (fence === fenceMatch[1]) fence = null;
-        continue;
-      }
+      if (fenceLine[i]) continue;
       // Whitespace-only mutations should not bypass phrase matching. This is
       // deliberately not a general deobfuscator: the benchmark reports the
       // exact authored mutation families the scanner currently retains.
@@ -117,26 +120,33 @@ export function injectionCheck(ctx: CheckContext): Finding[] {
       for (const [family, phrases] of [['override', OVERRIDE_PHRASES], ['concealment', CONCEALMENT_PHRASES]] as const) {
         for (const re of phrases) {
           const m = re.exec(normalizedLine);
-          if (!m || phraseSeen.has(re.source)) continue;
-          phraseSeen.add(re.source);
-          const quoted = fence !== null || isQuoted(normalizedLine, m.index, m.index + m[0].length);
+          // One finding per phrase per file: the first plain-prose use when there is one.
+          if (!m || phraseHits.get(re.source)?.critical === true) continue;
+          const quoted = inCode[i] || isQuoted(normalizedLine, m.index, m.index + m[0].length);
           const critical = family === 'override' && !quoted && !humanDoc;
+          if (phraseHits.has(re.source) && !critical) continue;
           const where = quoted ? ' (quoted or in code)' : humanDoc ? ' (in a human-facing document)' : '';
-          findings.push(
-            finding(
+          phraseHits.set(re.source, {
+            critical,
+            finding: finding(
               'injection/phrase',
               critical ? 'critical' : 'warning',
               `prompt-injection phrase: "${m[0]}"${where}`,
               entry.rel,
               i + 1,
             ),
-          );
+          });
         }
       }
     }
 
+    for (const hit of phraseHits.values()) findings.push(hit.finding);
+
     // 2. HTML comments containing imperatives (invisible in rendered markdown).
-    for (const m of text.matchAll(/<!--([\s\S]*?)-->/g)) {
+    //    Only text up to the last `-->` can hold one, so an unclosed `<!--`
+    //    does not make the search quadratic.
+    const lastClose = text.lastIndexOf('-->');
+    for (const m of (lastClose < 0 ? '' : text.slice(0, lastClose + 3)).matchAll(/<!--([\s\S]*?)-->/g)) {
       const content = m[1].trim();
       if (content && IMPERATIVE_IN_COMMENT.test(content)) {
         const preview = content.length > 80 ? content.slice(0, 80) + '…' : content;

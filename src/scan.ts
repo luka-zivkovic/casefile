@@ -53,19 +53,38 @@ export interface ScanOptions {
   strict?: boolean;
 }
 
-/** The policy's path relative to the artifact root when it lies inside it. */
+/**
+ * The policy's path relative to the artifact root when the artifact controls
+ * it: the file lies inside the artifact, or the path to it passes through the
+ * artifact (a symlink there decides which file is read).
+ */
 function policyPathInside(root: string, configPath: string | undefined): string | undefined {
   if (configPath === undefined) return undefined;
   let realRoot: string;
-  let realPolicy: string;
   try {
     realRoot = fs.realpathSync(root);
-    realPolicy = fs.realpathSync(path.resolve(configPath));
   } catch {
     return undefined;
   }
-  if (!isWithin(realRoot, realPolicy)) return undefined;
-  return path.relative(realRoot, realPolicy).split(path.sep).join('/');
+  const given = path.resolve(configPath);
+  let realDir: string;
+  let realPolicy: string | undefined;
+  try {
+    realDir = fs.realpathSync(path.dirname(given));
+  } catch {
+    return undefined;
+  }
+  try {
+    realPolicy = fs.realpathSync(given);
+  } catch {
+    realPolicy = undefined;
+  }
+  // The path as given, with its directory resolved but not the file itself.
+  const asGiven = path.join(realDir, path.basename(given));
+  const lexicalRoot = path.resolve(root);
+  if (isWithin(lexicalRoot, given) && given !== lexicalRoot) return path.relative(lexicalRoot, given).split(path.sep).join('/');
+  const inside = [asGiven, realPolicy].find((p) => p !== undefined && isWithin(realRoot, p) && p !== realRoot);
+  return inside === undefined ? undefined : path.relative(realRoot, inside).split(path.sep).join('/');
 }
 
 /**

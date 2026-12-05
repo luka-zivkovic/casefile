@@ -102,15 +102,41 @@ function pluginNameFor(plugin: PluginRef, artifactRoot: string): string {
   return plugin.dir === artifactRoot ? ROOT_PLUGIN_PLACEHOLDER : path.basename(plugin.dir);
 }
 
-/** Explicit skill directories a marketplace entry lists, resolved inside its plugin dir. */
+/** The `skills` paths a plugin's manifest or marketplace entry declares. */
+function declaredSkillPaths(plugin: PluginRef): unknown[] {
+  const out: unknown[] = [];
+  const add = (listed: unknown) => {
+    if (typeof listed === 'string') out.push(listed);
+    else if (Array.isArray(listed)) out.push(...listed);
+  };
+  add(plugin.entry?.value['skills']);
+  try {
+    const manifest = JSON.parse(readSmallUtf8File(path.join(plugin.dir, '.claude-plugin', 'plugin.json'), 'plugin.json')) as unknown;
+    if (isRecord(manifest)) add(manifest['skills']);
+  } catch {
+    // An unreadable or invalid manifest is reported by the structural and surface checks.
+  }
+  return out;
+}
+
+/**
+ * Skill directories a plugin declares by path: a skill directory itself, or a
+ * directory of skills. Only paths that name a walked directory are followed.
+ */
 function listedSkillDirs(plugin: PluginRef, artifactRoot: string): string[] {
-  const listed = plugin.entry?.value['skills'];
-  const paths = typeof listed === 'string' ? [listed] : Array.isArray(listed) ? listed : [];
   const out: string[] = [];
-  for (const p of paths) {
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(artifactRoot);
+  } catch {
+    return out;
+  }
+  for (const p of declaredSkillPaths(plugin)) {
     if (typeof p !== 'string' || p === '' || path.isAbsolute(p)) continue;
-    const dir = path.resolve(plugin.dir, p);
-    if (isWithin(artifactRoot, dir) && isSkillDir(dir)) out.push(dir);
+    const dir = path.resolve(plugin.dir, p.replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, './'));
+    if (!isWithin(artifactRoot, dir) || directPath(artifactRoot, realRoot, dir) !== 'direct') continue;
+    if (isSkillDir(dir)) out.push(dir);
+    else out.push(...findSkillDirs(dir));
   }
   return out;
 }
@@ -137,6 +163,37 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * How a path inside the artifact reaches its bytes. Only a path that names a
+ * walked entry exactly is analyzed there: one that passes through a symlink
+ * (`symlink`, or `escapes` when the target is outside the root), lies in the
+ * root `.git` (`git`, never walked), or does not exist as spelled (`missing`,
+ * which includes a match by letter case alone on a case-insensitive file
+ * system, so every platform reports the same) is not.
+ */
+export function directPath(root: string, realRoot: string, target: string): 'direct' | 'symlink' | 'escapes' | 'git' | 'missing' {
+  const rel = path.relative(root, target);
+  if (rel.split(path.sep)[0] === '.git') return 'git';
+  let real: string;
+  let exact: string;
+  try {
+    real = fs.realpathSync(target);
+    exact = fs.realpathSync.native(target);
+  } catch {
+    return 'missing';
+  }
+  if (!isWithin(realRoot, real)) return 'escapes';
+  const expected = path.join(realRoot, rel);
+  if (real !== expected) return 'symlink';
+  let exactRoot: string;
+  try {
+    exactRoot = fs.realpathSync.native(root);
+  } catch {
+    return 'missing';
+  }
+  return exact === path.join(exactRoot, rel) ? 'direct' : 'missing';
+}
+
 /** Resolve a marketplace entry's `source` without fetching or executing anything. */
 function resolveSource(source: unknown, root: string, realRoot: string, pluginRoot: unknown): MarketplaceSourceResolution {
   if (typeof source === 'string') {
@@ -152,24 +209,21 @@ function resolveSource(source: unknown, root: string, realRoot: string, pluginRo
       if (!isWithin(root, dir)) return { kind: 'outside', path: source };
     }
     for (const dir of candidates) {
-      let stat: fs.Stats;
-      try {
-        stat = fs.lstatSync(dir);
-      } catch {
-        continue;
+      // A symlinked source is followed by the installer but never by the
+      // walker, so its content is not analyzed even when it stays inside.
+      switch (directPath(root, realRoot, dir)) {
+        case 'missing':
+          continue;
+        case 'git':
+          return { kind: 'outside', path: source, reason: 'is inside the root .git directory, which is not part of the analyzed artifact' };
+        case 'escapes':
+          return { kind: 'outside', path: source };
+        case 'symlink':
+          return { kind: 'missing', path: source, reason: 'is reached through a symlink, which Casefile does not follow; its content was not analyzed at that path' };
+        case 'direct':
+          if (fs.statSync(dir).isDirectory()) return { kind: 'local', dir };
+          continue;
       }
-      if (stat.isSymbolicLink()) {
-        let real: string;
-        try {
-          real = fs.realpathSync(dir);
-        } catch {
-          return { kind: 'missing', path: source };
-        }
-        // A symlinked source is followed by the installer but never by the
-        // walker, so its content is not analyzed even when it stays inside.
-        return isWithin(realRoot, real) ? { kind: 'missing', path: source } : { kind: 'outside', path: source };
-      }
-      if (stat.isDirectory()) return { kind: 'local', dir };
     }
     return { kind: 'missing', path: source };
   }

@@ -81,14 +81,14 @@ const LINE_RULES: LineRule[] = [
   {
     ruleId: 'capability/pipe-to-shell',
     severity: 'critical',
-    pattern: /\b(curl|wget)\b[^\n]*\|\s*(sudo\s+)?(sh|bash|zsh|dash|python3?|node|perl|ruby)\b/,
+    pattern: /\b(curl|wget)\b(?:(?!\b(?:curl|wget)\b)[^\n])*\|\s*(sudo\s+)?(sh|bash|zsh|dash|python3?|node|perl|ruby)\b/,
     message: 'downloads content and pipes it directly into an interpreter',
   },
   {
     ruleId: 'capability/eval-download',
     severity: 'critical',
     pattern:
-      /(\b(eval|source|exec)\b[^\n]*\$\(\s*(curl|wget)\b)|(\b(sh|bash|zsh)\s+(-c\s+)?["']?\$\(\s*(curl|wget)\b)|(\b(sh|bash|zsh)\s+<\(\s*(curl|wget)\b)|(\beval\s*\(\s*(await\s+)?(fetch|.*\.(text|body))\b)/,
+      /(\b(eval|source|exec)\b(?:(?!\b(?:eval|source|exec)\b)[^\n])*\$\(\s*(curl|wget)\b)|(\b(sh|bash|zsh)\s+(-c\s+)?["']?\$\(\s*(curl|wget)\b)|(\b(sh|bash|zsh)\s+<\(\s*(curl|wget)\b)|(\beval\s*\(\s*(await\s+)?(fetch|[^\n]{0,200}\.(text|body))\b)/,
     message: 'evaluates or executes downloaded content',
   },
   {
@@ -128,7 +128,7 @@ const LINE_RULES: LineRule[] = [
     ruleId: 'capability/write-outside-artifact',
     severity: 'warning',
     pattern:
-      /((>>?\s*)(\/(?!tmp\b|dev\/null)[A-Za-z0-9_.-]|~\/|\$HOME\b))|(\b(cp|mv|tee|install)\b[^\n]*\s(\/(?!tmp\b|dev\/null)[A-Za-z0-9_.-][^\s]*|~\/[^\s]+|\$HOME[^\s]*))/,
+      /((>>?\s*)(\/(?!tmp\b|dev\/null)[A-Za-z0-9_.-]|~\/|\$HOME\b))|(\b(cp|mv|tee|install)\b(?:(?!\b(?:cp|mv|tee|install)\b)[^\n])*\s(\/(?!tmp\b|dev\/null)[A-Za-z0-9_.-][^\s]*|~\/[^\s]+|\$HOME[^\s]*))/,
     message: 'writes to an absolute or home path outside the artifact directory',
   },
 ];
@@ -145,11 +145,17 @@ const SLASH_COMMENT_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts']);
 
 /**
  * A call that can execute a shell command from JavaScript, TypeScript,
- * Python, Ruby, or Perl source. Without one on the line, shell download
+ * Python, Ruby, or Perl source: a process call, Ruby `%x(...)`, or Perl
+ * `qx(...)`. Without one on the line or the lines around it, shell download
  * syntax in such a file is text (a test string, a message, documentation).
  */
 const EXEC_SINK =
-  /\b(eval|exec\w*|spawn\w*|system|popen|Popen|check_output|check_call|call|run|shell_exec|passthru)\s*\(|child_process|subprocess|os\.system|shell\s*=\s*True/;
+  /\b(eval|exec\w*|spawn\w*|system|popen|Popen|check_output|check_call|call|run|shell_exec|passthru)\s*\(|child_process|subprocess|os\.system|shell\s*=\s*True|\bqx\s*[({[\/|!'"]|%x[({[]|\bIO\.popen\b|\bOpen3\b/;
+/** Ruby and Perl backticks run their contents as a shell command. */
+const BACKTICK_COMMAND = /`[^`]*\b(?:curl|wget)\b[^`]*`/;
+/** Lines before and after a match where the call that runs it may sit (a command built on one line, run on the next). */
+const EXEC_WINDOW_BEFORE = 2;
+const EXEC_WINDOW_AFTER = 3;
 
 const SHELL_DOWNLOAD_RULES = new Set(['capability/pipe-to-shell', 'capability/eval-download']);
 
@@ -185,12 +191,16 @@ export function scanText(
       if (seen.has(rule.ruleId)) continue;
       if (rule.matcher ? rule.matcher(current) : rule.pattern!.test(current)) {
         seen.add(rule.ruleId);
-        const textOnly = language !== 'shell' && SHELL_DOWNLOAD_RULES.has(rule.ruleId) && !EXEC_SINK.test(current);
+        const textOnly =
+          language !== 'shell' &&
+          SHELL_DOWNLOAD_RULES.has(rule.ruleId) &&
+          !(language === 'hash' && BACKTICK_COMMAND.test(current)) &&
+          !lines.slice(Math.max(0, i - EXEC_WINDOW_BEFORE), i + EXEC_WINDOW_AFTER + 1).some((l) => EXEC_SINK.test(l));
         findings.push(
           finding(
             rule.ruleId,
             textOnly ? 'warning' : rule.severity,
-            `${context} ${rule.message}${textOnly ? ' (as text, with no exec call on the line)' : ''}`,
+            `${context} ${rule.message}${textOnly ? ' (as text, with no exec call nearby)' : ''}`,
             relFile,
             line ?? i + 1,
           ),

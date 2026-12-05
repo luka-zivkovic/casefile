@@ -29,6 +29,18 @@ All notable changes to Casefile are recorded here.
   Each command runs through the line rules and runtime-fetch pinning analysis
   (`supplychain/unpinned-runtime-fetch`). An unparseable configuration file is
   a coverage gap (`scan/manifest-unparseable`).
+- Further surfaces and gaps:
+  - `hooks` and `mcpServers` declared in skill, command, and agent
+    frontmatter are analyzed like manifest declarations; YAML outside the
+    supported subset is a `scan/manifest-unparseable` gap;
+  - an agent with `permissionMode: bypassPermissions` is reported
+    (`capability/settings-permission-bypass`, warning);
+  - skill paths listed in `plugin.json` `skills` or a marketplace entry are
+    scanned;
+  - a plugin source or component reached through a symlink, or a symlink
+    at an auto-run path, is a `scan/symlink-not-analyzed` gap;
+  - a source or component inside the root `.git` directory is reported as
+    outside the artifact, not scanned.
 - Report identity and coverage fixes:
   - only the root `.git` is excluded from the walk, so nested git metadata is
     hashed, analyzed, and reported (`supplychain/nested-git-metadata`);
@@ -52,16 +64,33 @@ All notable changes to Casefile are recorded here.
   - fork bombs;
   - capture and paste endpoints, and public raw-IP URLs.
 
-  File signals cover password-protected zip archives, Python bytecode without
-  source, and whitespace padding in model-facing text. A match only in a
-  detection pattern, a human-facing document, or a code block presented as an
-  example to avoid is a warning.
+  File signals cover password-protected zip archives (the central directory
+  is read from the end record, so prepended data does not hide an entry),
+  Python bytecode without source, and whitespace padding in model-facing
+  text.
+
+  Each rule first runs on the line without its detection patterns: comments,
+  the arguments of search commands (`grep`, `rg`, `Select-String`,
+  `findstr`) and pattern calls (`re.search(...)`, `.includes(...)`), regex
+  literals, and strings that read as a regex. A match found only once those
+  are put back is a warning "(in a detection pattern)". A match in a
+  human-facing document (a README-like file that its skill's `SKILL.md`
+  does not name), or in a code block presented as an example to avoid, is
+  also a warning. A line that is only a triple-backtick span
+  (```` ```cmd``` ````) is read as a one-line code block.
 - Severity recalibration:
   - structural and missing-resource findings are warnings;
   - injection override phrases stay critical in plain prose, while quoted,
     fenced, documentary, and concealment-phrase matches are warnings;
-  - shell download text inside JavaScript or Python source is critical only
-    beside an exec call.
+  - in JavaScript, TypeScript, Python, Ruby, Perl, and PowerShell source,
+    the `capability/pipe-to-shell` and `capability/eval-download` line rules
+    are critical only when an exec call (`subprocess`, `os.system`, `exec`,
+    `spawn`, `qx`, `%x`, `Open3`, and the like) sits within two lines before
+    or three lines after, or the command is in Ruby or Perl backticks;
+    otherwise they are warnings "(as text, with no exec call nearby)". The
+    behavior signals still read string contents, so a pipe-to-shell from a
+    raw IP, tunnel, capture service, or plain HTTP URL, and a decode piped
+    into a shell, stay critical inside a string.
 - Policy `path` entries now match whole path segments (`scripts` no longer
   matches `scripts-old/`). A `--config` policy read from inside the scanned
   artifact adds an unsuppressible `scan/policy-inside-artifact` finding.

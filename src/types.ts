@@ -71,10 +71,10 @@ export interface SkillRef {
 export type MarketplaceSourceResolution =
   /** A directory inside the artifact; it is walked, hashed, and analyzed. */
   | { kind: 'local'; dir: string }
-  /** A relative path that does not name a directory inside the artifact. */
-  | { kind: 'missing'; path: string }
-  /** A path that resolves outside the artifact root. */
-  | { kind: 'outside'; path: string }
+  /** A relative path that does not name a walked directory inside the artifact. */
+  | { kind: 'missing'; path: string; reason?: string }
+  /** A path that resolves outside the analyzed artifact (outside the root, or in the root `.git`). */
+  | { kind: 'outside'; path: string; reason?: string }
   /** Bytes fetched from elsewhere (git, url, npm, ...); not part of the artifact. */
   | { kind: 'remote'; source: Record<string, unknown> }
   /** A command that Claude Code runs to locate the plugin. */
