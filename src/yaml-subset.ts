@@ -395,7 +395,7 @@ export function frontmatterValue(text: string, key: string): { value: unknown; l
       if (!(error instanceof Unsupported)) throw error;
     }
     if (found === undefined || found === '<<' || /^[?{[&*!%]/.test(line)) {
-      if (found === undefined && !/^[?{[&*!%<]/.test(line)) continue; // a stray line Claude Code's reader would reject too
+      if (found === undefined && !/^[?{[&*!%]/.test(line)) continue; // a stray line Claude Code's reader would reject too
       if (opaque < 0) opaque = i;
       continue;
     }
