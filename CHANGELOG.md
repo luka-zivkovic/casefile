@@ -32,9 +32,11 @@ All notable changes to Casefile are recorded here.
 - Further surfaces and gaps:
   - `hooks` and `mcpServers` declared in skill, command, and agent
     frontmatter are analyzed like manifest declarations, with quoted keys
-    and double-quoted escapes resolved; YAML outside the supported subset
-    (anchors, aliases, tags, merge and complex keys, multi-line plain or
-    quoted scalars, a key declared twice, deep nesting) is a
+    and double-quoted escapes resolved, lines ended by CR LF, LF, or a lone
+    CR, and other keys' multi-line quoted values skipped; YAML outside the
+    supported subset (anchors, aliases, tags, directives, merge and complex
+    keys, top-level flow collections, multi-line plain or quoted scalars
+    inside the declaration, a key declared twice, deep nesting) is a
     `scan/manifest-unparseable` gap;
   - an agent with `permissionMode: bypassPermissions` is reported
     (`capability/settings-permission-bypass`, warning);
@@ -69,16 +71,35 @@ All notable changes to Casefile are recorded here.
 
   File signals cover password-protected zip archives (each central directory
   is read from its end record, so prepended data or an archive joined to
-  another does not hide an entry),
+  another does not hide an entry; past 64 end records, or when a directory
+  cannot be read, every record header is checked instead),
   Python bytecode without source, and whitespace padding in model-facing
   text.
 
   Each rule first runs on the line without its detection patterns: comments,
   the arguments of search commands (`grep`, `rg`, `Select-String`,
   `findstr`) and pattern calls (`re.search(...)`, `.includes(...)`), regex
-  literals, and strings that read as a regex when no code on or near the
-  line runs a string. A match found only once those are put back is a
-  warning "(in a detection pattern)". A match in a
+  literals, and strings that read as a regex where no code runs them. A
+  string is kept, however it reads, where code runs it:
+  - in a program, on a line within two lines before or three after a
+    process call, an `eval`-like code sink, `shell=True`, Ruby or Perl
+    `system`, `exec`, `qx`, `%x`, or (in Ruby and Perl) backticks, PHP's
+    shell functions, or PowerShell's `Invoke-Expression`, or one of these
+    under another name (`sh = os.system`, `from subprocess import run as
+    go`, `const { exec: go } = require('child_process')`);
+  - in a program or shell, on a line that assigns a name such a call uses,
+    directly or through other assignments and `for` loops, with the rest of
+    a bracketed value;
+  - in shell, on every line except one whose only command is an
+    assignment (with an array's element lines), a `[[ ... =~ ... ]]` test,
+    or a call to a function of the same script that does not run its
+    arguments; quoted text such as `"a | sh"` does not by itself make a
+    line run a string, but `$(...)` and backticks in double quotes do.
+
+  In Perl, `qx#...#`, `m{...}`, `s|a|b|`, and `/.../` matches are strings,
+  so a `#` inside them does not start a comment. A match found only once
+  detection patterns are put back is a warning "(in a detection pattern)".
+  A match in a
   human-facing document (a README-like file that its skill's `SKILL.md`
   does not name), or in a code block presented as an example to avoid, is
   also a warning. A line that is only a triple-backtick span
@@ -91,7 +112,8 @@ All notable changes to Casefile are recorded here.
     the `capability/pipe-to-shell` and `capability/eval-download` line rules
     are critical only when an exec call (`subprocess`, `os.system`, `exec`,
     `spawn`, `qx`, `%x`, `Open3`, and the like) sits within two lines before
-    or three lines after, or the command is in Ruby or Perl backticks;
+    or three lines after, or the command is in backticks in a Ruby or Perl
+    script (by its extension, or by its shebang when it has none);
     otherwise they are warnings "(as text, with no exec call nearby)". The
     behavior signals still read string contents, so a pipe-to-shell from a
     raw IP, tunnel, capture service, or plain HTTP URL, and a decode piped

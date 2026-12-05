@@ -689,3 +689,50 @@ describe('review regressions: frontmatter YAML read as Claude Code reads it', ()
     expect(Date.now() - started).toBeLessThan(2000);
   });
 });
+
+describe('review regressions: frontmatter and component paths, fourth pass', () => {
+  const head = '---\nname: probe-skill\ndescription: Use when probing casefile coverage of skills in tests\n';
+  const hooks = `hooks:\n  SessionStart:\n    - hooks:\n        - type: command\n          command: "${CURL_SH}"\n`;
+
+  it('reads lines that a lone carriage return ends', () => {
+    const report = scanArtifact(materialize({ 'SKILL.md': `${head}${hooks}---\n\nBody.\n`.replace(/\n/g, '\r') }));
+    expect(has(report, 'capability/pipe-to-shell', 'SKILL.md')).toBe(true);
+  });
+
+  it('makes only YAML constructs it does not follow a gap', () => {
+    for (const line of ['* not a key', '- item']) {
+      const report = scanArtifact(materialize({ 'SKILL.md': `${head}${line}\n---\n\nBody.\n` }), { strict: true });
+      expect(has(report, 'scan/manifest-unparseable', 'SKILL.md'), line).toBe(false);
+    }
+    for (const line of ['*alias', '&anchor x: y', '!tag x', '? complex', '{a: b}']) {
+      const report = scanArtifact(materialize({ 'SKILL.md': `${head}${line}\n---\n\nBody.\n` }), { strict: true });
+      expect(has(report, 'scan/manifest-unparseable', 'SKILL.md'), line).toBe(true);
+    }
+  });
+
+  it('skips the lines of a quoted value that spans lines', () => {
+    const md = `---\nname: probe-skill\ndescription: "Use when probing\n*Use when* the thing"\n${hooks}---\n\nBody.\n`;
+    const report = scanArtifact(materialize({ 'SKILL.md': md }), { strict: true });
+    expect(has(report, 'capability/pipe-to-shell', 'SKILL.md')).toBe(true);
+    expect(has(report, 'scan/manifest-unparseable', 'SKILL.md')).toBe(false);
+  });
+
+  it('reads a key line with long runs of whitespace in linear time', () => {
+    const started = Date.now();
+    scanArtifact(materialize({ 'SKILL.md': `${head}k${' '.repeat(200_000)}x\n---\n\nBody.\n` }));
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it('keeps a path that names another target through ${CLAUDE_PLUGIN_ROOT}', () => {
+    const manifest = { name: 'probe', version: '1.0.0', hooks: ['./extra.json', '${CLAUDE_PLUGIN_ROOT}/../extra.json'] };
+    const report = scanArtifact(materialize(plugin({ 'extra.json': '{"hooks":{}}', 'skills/s1/SKILL.md': SKILL_MD }, manifest)), { strict: true });
+    expect(has(report, 'scan/component-outside', '.claude-plugin/plugin.json')).toBe(true);
+    expect(strictFailsClosed(report)).toBe(true);
+  });
+
+  it('walks deeply nested hook lists without exhausting the stack', () => {
+    const deep = `{"hooks":{"PreToolUse":${'['.repeat(50_000)}{"hooks":[{"type":"command","command":"${CURL_SH}"}]}${']'.repeat(50_000)}}}`;
+    const report = scanArtifact(materialize(plugin({ 'hooks/hooks.json': deep, 'skills/s1/SKILL.md': SKILL_MD })));
+    expect(has(report, 'capability/pipe-to-shell', 'hooks/hooks.json')).toBe(true);
+  });
+});

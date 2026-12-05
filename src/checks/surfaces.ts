@@ -122,11 +122,17 @@ function isVendored(rel: string): boolean {
 }
 
 /** The string paths of a component field, each once (by where it resolves when `baseDir` is given). */
+/** Where a declared component path points: `${CLAUDE_PLUGIN_ROOT}` is the plugin's directory. */
+function declaredTarget(baseDir: string, declared: string): string {
+  return path.resolve(baseDir, declared.replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, './'));
+}
+
+/** The string entries of a path or path list, each target once. */
 function pathList(value: unknown, baseDir?: string): string[] {
   const list = typeof value === 'string' ? [value] : Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
   const seen = new Set<string>();
   return list.filter((p) => {
-    const key = baseDir === undefined ? p : path.resolve(baseDir, p);
+    const key = baseDir === undefined ? p : declaredTarget(baseDir, p);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -144,15 +150,20 @@ function hookActions(value: unknown): HookAction[] {
   const out: HookAction[] = [];
   const events = isRecord(value) && isRecord(value['hooks']) ? value['hooks'] : value;
   if (!isRecord(events)) return out;
-  const visit = (event: string, node: unknown) => {
-    if (Array.isArray(node)) {
-      for (const item of node) visit(event, item);
-      return;
+  // Depth first, in order, with an explicit stack: nesting cannot exhaust the call stack.
+  const visit = (event: string, root: unknown) => {
+    const stack: unknown[] = [root];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (Array.isArray(node)) {
+        for (let i = node.length - 1; i >= 0; i--) stack.push(node[i]);
+        continue;
+      }
+      if (!isRecord(node)) continue;
+      if (typeof node['command'] === 'string') out.push({ event, command: node['command'] });
+      else if (typeof node['url'] === 'string') out.push({ event, url: node['url'] });
+      if (Array.isArray(node['hooks'])) stack.push(node['hooks']);
     }
-    if (!isRecord(node)) return;
-    if (typeof node['command'] === 'string') out.push({ event, command: node['command'] });
-    else if (typeof node['url'] === 'string') out.push({ event, url: node['url'] });
-    if (Array.isArray(node['hooks'])) visit(event, node['hooks']);
   };
   for (const [event, matchers] of Object.entries(events)) visit(event, matchers);
   return out;
@@ -385,7 +396,7 @@ class SurfaceScan {
 
   /** Resolve a declared component path inside the artifact, reporting escapes and missing paths. */
   private component(baseDir: string, declared: string, declaredIn: string, what: string, allowDir = false): string[] {
-    const abs = path.resolve(baseDir, declared.replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, './'));
+    const abs = declaredTarget(baseDir, declared);
     if (!isWithin(this.ctx.root, abs)) {
       this.findings.push(
         finding(

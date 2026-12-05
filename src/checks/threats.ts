@@ -52,6 +52,65 @@ function closingQuote(line: string, from: number, quote: string): number {
   return -1;
 }
 
+const PERL_QUOTE_OPS = new Set(['q', 'qq', 'qw', 'qx', 'qr', 'm', 's', 'tr', 'y']);
+const PERL_CLOSE: Record<string, string> = { '{': '}', '(': ')', '[': ']', '<': '>' };
+/** Words after which `/` starts a Perl match rather than a division. */
+const PERL_MATCH_AFTER = /^(?:split|grep|map|if|unless|and|or|not|return|when|while|until)$/;
+
+/** Index of the delimiter that closes a Perl quote part opened at `at`, or -1. Linear. */
+function perlPartEnd(line: string, at: number): number {
+  const open = line[at];
+  const close = PERL_CLOSE[open];
+  if (close === undefined) return closingQuote(line, at + 1, open);
+  let depth = 1;
+  for (let j = at + 1; j < line.length; j++) {
+    const c = line[j];
+    if (c === '\\') j++;
+    else if (c === open) depth++;
+    else if (c === close && --depth === 0) return j;
+  }
+  return -1;
+}
+
+/**
+ * Perl: when the character at `at` opens a quote-like operator (`qx#cmd#`,
+ * `q{text}`, `s|a|b|`) or a match (`=~ /a#b/`), the index just after it
+ * ends, or the line's end when it does not close on the line; otherwise -1.
+ * Their contents are strings, so a `#` inside them does not start a comment.
+ */
+function perlQuoteEnd(line: string, at: number): number {
+  const open = line[at];
+  if (!'#{([</|!'.includes(open)) return -1;
+  let j = at - 1;
+  while (j >= 0 && (line[j] === ' ' || line[j] === '\t')) j--;
+  let k = j;
+  while (k >= 0 && /[A-Za-z_]/.test(line[k])) k--;
+  const word = line.slice(k + 1, j + 1);
+  const free = k < 0 || !/[\w$@%&]/.test(line[k]) && !(line[k] === '>' && line[k - 1] === '-');
+  let parts: number;
+  if (PERL_QUOTE_OPS.has(word) && free && (open !== '#' || j === at - 1)) {
+    parts = word === 's' || word === 'tr' || word === 'y' ? 2 : 1;
+  } else if (open === '/' && (j < 0 || (word === '' ? /[(,=~!{;&|?:]/.test(line[j]) : free && PERL_MATCH_AFTER.test(word)))) {
+    parts = 1;
+  } else {
+    return -1;
+  }
+  let start = at;
+  for (; parts > 0; parts--) {
+    const end = perlPartEnd(line, start);
+    if (end < 0) return line.length;
+    if (parts === 1) return end + 1;
+    // `s{a}{b}` opens its second part with a new delimiter; `s#a#b#` reuses the closing one.
+    start = end;
+    if (PERL_CLOSE[line[at]] !== undefined) {
+      start = end + 1;
+      while (start < line.length && /\s/.test(line[start])) start++;
+      if (start >= line.length) return line.length;
+    }
+  }
+  return line.length;
+}
+
 /**
  * The code of one line in a program: string contents collapsed to empty
  * quotes and comments dropped, tracking strings and block comments that span
@@ -59,7 +118,7 @@ function closingQuote(line: string, from: number, quote: string): number {
  * later lines; other quotes end with the line, and a quote with no closing
  * quote on its line is kept as code. Linear in the line.
  */
-function stripLine(line: string, state: LexState, language: 'hash' | 'slash'): string {
+function stripLine(line: string, state: LexState, language: 'hash' | 'slash', perl = false): string {
   let out = '';
   const unclosed = new Set<string>();
   let i = 0;
@@ -81,6 +140,14 @@ function stripLine(line: string, state: LexState, language: 'hash' | 'slash'): s
       continue;
     }
     const ch = line[i];
+    if (perl) {
+      const end = perlQuoteEnd(line, i);
+      if (end >= 0) {
+        out += '""';
+        i = end;
+        continue;
+      }
+    }
     // Perl's `$#array` (last index) is not a comment.
     if (language === 'hash' && ch === '#' && line[i - 1] !== '$') return out;
     if (language === 'slash' && ch === '/' && line[i + 1] === '/') return out;
@@ -117,13 +184,20 @@ function stripLine(line: string, state: LexState, language: 'hash' | 'slash'): s
 }
 
 /** Where a comment starts on a line that does not begin inside a string, or -1. Linear. */
-function commentStart(line: string, language: ScriptLanguage): number {
+function commentStart(line: string, language: ScriptLanguage, perl = false): number {
   const unclosed = new Set<string>();
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (ch === '\\') {
       i++;
       continue;
+    }
+    if (perl) {
+      const end = perlQuoteEnd(line, i);
+      if (end >= 0) {
+        i = end - 1;
+        continue;
+      }
     }
     if ((ch === '"' || ch === "'" || ch === '`') && !unclosed.has(ch)) {
       // In shell, a single quote has no escapes; the difference does not matter for finding `#`.
@@ -263,10 +337,10 @@ function removePatternLiterals(text: string, language: ScriptLanguage, keepStrin
  * pipe), the arguments of a pattern call (`re.search(...)`, `.includes(...)`),
  * and regex literals or regex-like strings. What is left is what the line does.
  */
-function withoutPatterns(text: string, language: ScriptLanguage, cutComment: boolean, keepStrings = false): string {
+function withoutPatterns(text: string, language: ScriptLanguage, cutComment: boolean, keepStrings = false, perl = false): string {
   let t = text;
   if (cutComment) {
-    const c = commentStart(t, language);
+    const c = commentStart(t, language, perl);
     if (c >= 0) t = t.slice(0, c);
   }
   if (SEARCH_COMMAND.test(t)) {
@@ -299,17 +373,101 @@ function withoutPatterns(text: string, language: ScriptLanguage, cutComment: boo
   return removePatternLiterals(t, language, keepStrings);
 }
 
-/**
+/*
  * Code that runs a string as a command or as code: a process or eval call in
  * a program, or `sh -c`, `eval`, `source`, or a pipe into a shell in shell.
- * Near such code a string is not taken as a detection pattern, however it
- * reads, so an artifact cannot lower a finding by adding `.*` to a command.
+ * Near such code, and where a value that such code runs is assigned, a
+ * string is not taken as a detection pattern, however it reads, so an
+ * artifact cannot lower a finding by adding `.*` to a command.
  */
-const PROGRAM_RUNNER =
-  /\b(?:eval|exec\w*|spawn\w*|system|popen|Popen|check_output|check_call|call|run|shell_exec|passthru|Function)\s*\(|child_process|subprocess|os\.system|shell\s*=\s*True|\bqx\s*[({[\/|!'"]|%x[({[]|\bIO\.popen\b|\bOpen3\b|\bStart-Process\b|\bInvoke-Expression\b|\biex\b/;
+
+/**
+ * Calls that run a string outside a process call or a code sink: Ruby and
+ * Perl `system` / `exec` with a string, Perl `qx`, Ruby `%x`, PHP's shell
+ * functions, and PowerShell's `Invoke-Expression`.
+ */
+const OTHER_RUNNER =
+  /\bshell\s*=\s*True\b|\bchild_process\.\w+\s*\(|\bsubprocess\.\w+\s*\(|(?<![\w.$])(?:system|exec|spawn)\s*[("'$]|(?<![\w.$])(?:popen|shell_exec|passthru|proc_open)\s*\(|\bqx\s*[({[\/|!'"#]|%x[({[]|\bIO\.popen\b|\bOpen3\.\w+|\b(?:iex|Invoke-Expression|Invoke-Command)\b/;
 /** Ruby and Perl backticks run their contents. */
 const BACKTICK_RUN = /`[^`]+`/;
-const SHELL_RUNNER = /\b(?:ba|z|da|k)?sh\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c\b|\b(?:eval|source|exec)\b|\|\s*(?:sudo\s+)?(?:\S*\/)?(?:(?:ba|z|da|k)?sh|python[0-9.]*|perl|ruby|node|php)\b|\$\(|`/;
+/**
+ * A runner bound to another name, or a module of runners imported under one:
+ * `sh = os.system`, `from subprocess import run as sh`, `import subprocess as sp`,
+ * `const cp = require('child_process')`, `const { exec: run } = require('child_process')`.
+ */
+const RUNNER_REF = String.raw`(?:os\.(?:system|popen|exec\w*|spawn\w*|startfile)|subprocess\.\w+|child_process\.\w+|require\s*\(\s*["'](?:node:)?child_process["']\s*\)(?:\.\w+)?|(?:eval|exec|Function|compile)\b)`;
+const RUNNER_ALIAS = new RegExp(
+  String.raw`^\s*(?:(?:const|let|var|my|local)\s+)?\$?([A-Za-z_]\w*)\s*=\s*${RUNNER_REF}\s*;?\s*$`,
+);
+const RUNNER_IMPORT =
+  /^\s*(?:from\s+(?:subprocess|os|pty|commands)\s+import\s+([^#\n]+)|import\s+(?:subprocess|os|pty)\s+as\s+(\w+)|(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\s*\(\s*["'](?:node:)?child_process["']|import\s*\{([^}]*)\}\s*from\s*["'](?:node:)?child_process["']|import\s+(?:\*\s+as\s+)?(\w+)\s+from\s*["'](?:node:)?child_process["'])/;
+/** Names that a destructured or `from` import binds: `run as sh`, `exec: run`. */
+function importedNames(list: string): [string, string][] {
+  const out: [string, string][] = [];
+  for (const part of list.split(',')) {
+    const words = part.replace(/[()]/g, ' ').trim().split(/\s+as\s+|\s*:\s*/);
+    const [name, bound] = [words[0].trim(), words[words.length - 1].trim()];
+    if (/^[A-Za-z_]\w*$/.test(name) && /^[A-Za-z_]\w*$/.test(bound)) out.push([name, bound]);
+  }
+  return out;
+}
+interface ShellBare {
+  /** The line with quoted text emptied and a trailing comment cut, or the raw line when a quote does not close. */
+  bare: string;
+  /** A `$(...)` or backtick inside double quotes: it runs. */
+  substitution: boolean;
+}
+
+/** A shell line read without its quoted text and trailing comment. Linear. */
+function shellBare(raw: string): ShellBare {
+  let bare = '';
+  let substitution = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '\\') {
+      bare += raw.slice(i, i + 2);
+      i++;
+    } else if (ch === "'") {
+      const close = raw.indexOf("'", i + 1);
+      if (close < 0) return { bare: raw, substitution };
+      bare += "''";
+      i = close;
+    } else if (ch === '"') {
+      const close = closingQuote(raw, i + 1, '"');
+      if (close < 0) return { bare: raw, substitution };
+      const body = raw.slice(i + 1, close);
+      if (body.includes('$(') || body.includes('`')) substitution = true;
+      bare += '""';
+      i = close;
+    } else if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]))) {
+      break;
+    } else {
+      bare += ch;
+    }
+  }
+  return { bare, substitution };
+}
+
+/**
+ * A shell line that runs a string: `sh -c`, `eval`, `source`, `exec`, a pipe
+ * into an interpreter, or a command substitution. The test reads the line
+ * without its quoted text, where `| sh` is only text, except that `$(...)`
+ * and backticks inside double quotes still run.
+ */
+function shellRuns(raw: string): boolean {
+  const { bare, substitution } = shellBare(raw);
+  return substitution || SHELL_RUNNER.test(bare);
+}
+
+/** A bare shell line that holds one command: no `;`, `|`, `&`, or command substitution. */
+function soleCommand(bare: string): boolean {
+  return !/[;|&`]|\$\(/.test(bare);
+}
+
+/** A bare shell line that only assigns: `X=value`, `export X=value`, `X=(` an array. */
+const PURE_ASSIGNMENT = /^\s*(?:(?:export|local|readonly|declare|typeset)\s+(?:-\w+\s+)*)?[A-Za-z_]\w*(?:\[[^\]\n]{0,80}\])?\+?=(?:\(.*|\S*\s*)$/;
+
+const SHELL_RUNNER = /\b(?:ba|z|da|k)?sh\s+(?:-[a-zA-Z]+\s+){0,6}-[a-zA-Z]*c\b|\b(?:eval|source|exec)\b|\|\s*(?:sudo\s+)?(?:[^\s|;&]*\/)?(?:(?:ba|z|da|k)?sh|python[0-9.]*|perl|ruby|node|php)\b|\$\(|`/;
 /** Lines before and after a program line where the call that runs it may sit. */
 const RUNNER_BEFORE = 2;
 const RUNNER_AFTER = 3;
@@ -323,7 +481,11 @@ export interface ThreatOptions {
   mention?: boolean;
   /** The text is shown as an example of what to avoid: findings are warnings. */
   example?: boolean;
+  /** Perl or Ruby source, where backticks run a command (and, in Perl, `qx#...#` is not a comment). */
+  dialect?: Dialect;
 }
+
+export type Dialect = 'perl' | 'ruby';
 
 interface Lines {
   /** Every line that is not blank or a comment. */
@@ -334,30 +496,224 @@ interface Lines {
   differs: boolean;
 }
 
-function codeLines(text: string, language: ScriptLanguage, firstLine: number): Lines {
+interface ParsedLine {
+  raw: string;
+  code: string;
+  continued: boolean;
+  keep: boolean;
+}
+
+/** The test for a program line that runs a string, with the runners this text binds to other names. */
+function programRunner(parsed: ParsedLine[], backticks: boolean): (code: string) => boolean {
+  const aliases = new Set<string>();
+  for (const { raw, keep } of parsed) {
+    if (!keep) continue;
+    const alias = RUNNER_ALIAS.exec(raw);
+    if (alias) aliases.add(alias[1]);
+    const imported = RUNNER_IMPORT.exec(raw);
+    if (!imported) continue;
+    if (imported[1] !== undefined) {
+      // `from os import path` binds no runner; `from subprocess import run` does.
+      const fromOs = /^\s*from\s+os\b/.test(raw);
+      for (const [name, bound] of importedNames(imported[1])) {
+        if (!fromOs || /^(?:system|popen|exec\w*|spawn\w*|startfile)$/.test(name)) aliases.add(bound);
+      }
+    }
+    for (const list of [imported[3], imported[4]]) if (list !== undefined) for (const [, bound] of importedNames(list)) aliases.add(bound);
+    for (const name of [imported[2], imported[5]]) if (name !== undefined) aliases.add(name);
+  }
+  const aliasCall = (code: string): boolean => {
+    if (aliases.size === 0) return false;
+    for (const m of code.matchAll(CALLEE)) if (aliases.has(m[1])) return true;
+    return false;
+  };
+  return (code) =>
+    PROCESS_START.test(code) || CODE_SINK.test(code) || OTHER_RUNNER.test(code) || aliasCall(code) || (backticks && BACKTICK_RUN.test(code));
+}
+/** A call by name, or of a method on a name: the name. */
+const CALLEE = /(?<![\w.$])([A-Za-z_]\w*)(?:\.\w+)?\s*\(/g;
+
+/** `NAME = value` (also `+=` and Perl's `.=`) in a program. */
+const PROGRAM_ASSIGN = /^\s*(?:(?:const|let|var|my|our|local)\s+)?[$@%]?([A-Za-z_]\w*)\s*(?::[\w[\], ]{1,80})?[+.]?=(?![=~>])/;
+/** `NAME=value`, `export NAME=value`, `NAME+=(...)` in shell. */
+const SHELL_ASSIGN = /^\s*(?:(?:export|local|readonly|declare|typeset)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)(?:\[[^\]\n]{0,80}\])?\+?=/;
+/** `for NAME in VALUES` / `for (const NAME of VALUES)`: the loop variable takes what the values hold. */
+const FOR_IN = /^\s*for\s*\(?\s*(?:(?:const|let|var|my|our)\s+)?[$@%]?([A-Za-z_]\w*)\s+(?:in|of)\b(.*)$/;
+/** A shell line that is only a `[[ ... =~ ... ]]` test: its strings are patterns. */
+function shellPatternTest(raw: string): boolean {
+  const { bare } = shellBare(raw);
+  return bare.includes('=~') && soleCommand(bare);
+}
+
+/** A shell function definition: `name() {`, `function name {`. */
+const SHELL_FUNCTION = /^\s*(?:function\s+([A-Za-z_][\w-]*)|([A-Za-z_][\w-]*)\s*\(\s*\))/;
+/** The command word of a shell line. */
+const SHELL_COMMAND_WORD = /^\s*(?:(?:then|do|else|if|elif|while|until|!|&&|\|\|)\s+)*([A-Za-z_][\w-]*)/;
+const POSITIONAL = /\$\{?[@*1-9]/;
+
+/**
+ * Shell lines that call a function this text defines, by whether that
+ * function runs its arguments (a runner line in its body uses `$1` or `$@`).
+ * A call's backslash-continued lines belong to it.
+ */
+function shellFunctionCalls(parsed: ParsedLine[], runs: boolean[]): { runner: boolean[]; local: boolean[] } {
+  const n = parsed.length;
+  const functions = new Map<string, boolean>();
+  let current: string | undefined;
+  for (let i = 0; i < n; i++) {
+    if (!parsed[i].keep) continue;
+    const def = SHELL_FUNCTION.exec(parsed[i].raw);
+    if (def) {
+      current = def[1] ?? def[2];
+      if (!functions.has(current)) functions.set(current, false);
+    }
+    if (current !== undefined && runs[i] && POSITIONAL.test(parsed[i].raw)) functions.set(current, true);
+  }
+  const runner = new Array<boolean>(n).fill(false);
+  const local = new Array<boolean>(n).fill(false);
+  if (functions.size === 0) return { runner, local };
+  let command: string | undefined;
+  for (let i = 0; i < n; i++) {
+    const continued = i > 0 && parsed[i - 1].raw.trimEnd().endsWith('\\');
+    if (!continued) command = parsed[i].keep && !SHELL_FUNCTION.test(parsed[i].raw) ? SHELL_COMMAND_WORD.exec(parsed[i].raw)?.[1] : undefined;
+    const runs = command === undefined ? undefined : functions.get(command);
+    if (runs === true) runner[i] = true;
+    else if (runs === false) local[i] = soleCommand(shellBare(parsed[i].raw).bare);
+  }
+  return { runner, local };
+}
+
+/** A shell line that runs a variable's value as its command: `$CMD args`. */
+const SHELL_VARIABLE_COMMAND = /^\s*(?:(?:then|do|else|&&|\|\|)\s+)?["']?\$\{?([A-Za-z_]\w*)/;
+const IDENTIFIER = /[A-Za-z_]\w*/g;
+const SHELL_VARIABLE = /\$\{?([A-Za-z_]\w*)/g;
+/** A name interpolated into a string: `f"{cmd}"`, `` `${cmd}` ``, `"#{cmd}"`. */
+const INTERPOLATED = /[$#]?\{\s*([A-Za-z_]\w*)/g;
+
+/**
+ * Which lines assign a value that runner lines run: the names a runner line
+ * uses, followed back through the assignments and `for` loops that build
+ * them, with the continuation lines of a bracketed value. Also, for shell,
+ * which lines are assignments at all. Linear in the text.
+ */
+/**
+ * For each line, the line where the brackets open from its start close
+ * again (the running bracket depth falls back to where it was before it), or
+ * the last line. One pass with a stack: the next smaller or equal prefix sum.
+ */
+function bracketCloses(delta: number[]): number[] {
+  const n = delta.length;
+  // before[k]: the depth before line k; before[n]: the depth after the last line.
+  const before = new Array<number>(n + 1);
+  before[0] = 0;
+  for (let k = 0; k < n; k++) before[k + 1] = before[k] + delta[k];
+  const close = new Array<number>(n).fill(n - 1);
+  const stack: number[] = [];
+  for (let m = 0; m <= n; m++) {
+    while (stack.length > 0 && before[m] <= before[stack[stack.length - 1]]) close[stack.pop()!] = m - 1;
+    if (m < n) stack.push(m);
+  }
+  return close;
+}
+
+function feedingLines(parsed: ParsedLine[], language: ScriptLanguage, runs: boolean[]): { feeds: boolean[]; assigns: boolean[] } {
+  const shell = language === 'shell';
+  const n = parsed.length;
+  const feeds = new Array<boolean>(n).fill(false);
+  const assigns = new Array<boolean>(n).fill(false);
+  /** Name -> the lines that assign it, each with the last line its value spans. */
+  const sources = new Map<string, { from: number; to: number }[]>();
+  const close = bracketCloses(parsed.map((p) => (p.keep ? bracketDelta(shell ? p.raw : p.code) : 0)));
+  /**
+   * The last line of the shell assignments seen so far. A line up to it is
+   * part of one (an array's elements), unless it also holds another command.
+   */
+  let assignedTo = -1;
+  for (let i = 0; i < n; i++) {
+    const p = parsed[i];
+    const text = shell ? p.raw : p.code;
+    const assign = p.keep ? (shell ? SHELL_ASSIGN : PROGRAM_ASSIGN).exec(text) : null;
+    const m = assign ?? (p.keep ? FOR_IN.exec(text) : null);
+    // A bracketed value continues until its brackets close, for at most 500 lines.
+    const to = m ? Math.min(close[i], i + 500) : i;
+    if (shell && p.keep) {
+      const { bare } = shellBare(p.raw);
+      if (assign && PURE_ASSIGNMENT.test(bare) && soleCommand(bare)) assignedTo = Math.max(assignedTo, to);
+      assigns[i] = i <= assignedTo && soleCommand(bare);
+    }
+    if (!m) continue;
+    let list = sources.get(m[1]);
+    if (list === undefined) sources.set(m[1], (list = []));
+    list.push({ from: i, to });
+  }
+  if (sources.size === 0) return { feeds, assigns };
+  const run = new Set<string>();
+  const pending: string[] = [];
+  const use = (name: string): void => {
+    if (run.has(name) || !sources.has(name)) return;
+    run.add(name);
+    pending.push(name);
+  };
+  /** Every name a line uses: identifiers (variables in shell) and names interpolated into its strings. */
+  const useNames = (i: number): void => {
+    const p = parsed[i];
+    if (shell) for (const m of p.raw.matchAll(SHELL_VARIABLE)) use(m[1]);
+    else for (const m of p.code.matchAll(IDENTIFIER)) use(m[0]);
+    for (const m of p.raw.matchAll(INTERPOLATED)) use(m[1]);
+  };
+  for (let i = 0; i < n; i++) {
+    const p = parsed[i];
+    if (!p.keep) continue;
+    if (runs[i]) useNames(i);
+    if (shell) {
+      const command = SHELL_VARIABLE_COMMAND.exec(p.raw);
+      if (command) use(command[1]);
+    }
+  }
+  // Each line is fed once: `skip` jumps over lines already fed.
+  const skip = Array.from({ length: n + 1 }, (_, i) => i);
+  const unfed = (i: number): number => {
+    let root = i;
+    while (skip[root] !== root) root = skip[root];
+    while (skip[i] !== root) [skip[i], i] = [root, skip[i]];
+    return root;
+  };
+  while (pending.length > 0) {
+    for (const { from, to } of sources.get(pending.pop()!)!) {
+      for (let i = unfed(from); i <= to; i = unfed(i + 1)) {
+        feeds[i] = true;
+        skip[i] = i + 1;
+        useNames(i);
+      }
+    }
+  }
+  return { feeds, assigns };
+}
+
+function codeLines(text: string, language: ScriptLanguage, firstLine: number, dialect?: Dialect): Lines {
   const all: CodeLine[] = [];
   const behavior: CodeLine[] = [];
   let differs = false;
+  const perl = dialect === 'perl' && language === 'hash';
   const { lines } = splitLinesCapped(text);
   const state: LexState = { quote: null, blockComment: false };
-  const parsed: { raw: string; code: string; continued: boolean; keep: boolean }[] = [];
+  const parsed: ParsedLine[] = [];
   for (const raw of lines) {
     const continued = state.quote !== null || state.blockComment;
     const inString = state.quote !== null;
-    const code = language === 'shell' ? raw : stripLine(raw, state, language);
+    const code = language === 'shell' ? raw : stripLine(raw, state, language, perl);
     const trimmed = raw.trim();
     const comment =
       trimmed === '' || (language === 'shell' ? trimmed.startsWith('#') && !trimmed.startsWith('#!') : !inString && code.trim() === '');
     parsed.push({ raw, code, continued, keep: !comment });
   }
-  // Which lines run a string, and so keep their strings in the behavior view.
-  const runs = parsed.map(
-    (p) =>
-      p.keep &&
-      (language === 'shell'
-        ? SHELL_RUNNER.test(p.raw)
-        : PROGRAM_RUNNER.test(p.code) || (language === 'hash' && BACKTICK_RUN.test(p.code))),
-  );
+  // Which lines run a string, and which assign what such a line runs: both
+  // keep their strings in the behavior view.
+  const isRunner = language === 'shell' ? shellRuns : programRunner(parsed, dialect !== undefined);
+  const runs = parsed.map((p) => p.keep && isRunner(language === 'shell' ? p.raw : p.code));
+  const calls = language === 'shell' ? shellFunctionCalls(parsed, runs) : undefined;
+  if (calls) for (let i = 0; i < runs.length; i++) runs[i] ||= calls.runner[i] && parsed[i].keep;
+  const { feeds, assigns } = feedingLines(parsed, language, runs);
   let lastRunner = -Infinity;
   const nextRunner = new Array<number>(parsed.length).fill(Infinity);
   for (let i = parsed.length - 1, next = Infinity; i >= 0; i--) {
@@ -368,12 +724,22 @@ function codeLines(text: string, language: ScriptLanguage, firstLine: number): L
     const { raw, code, continued, keep } = parsed[i];
     if (runs[i]) lastRunner = i;
     if (!keep) continue;
-    const nearRunner =
-      language === 'shell' ? runs[i] : i - lastRunner <= RUNNER_BEFORE || nextRunner[i] - i <= RUNNER_AFTER;
+    // In shell a string is an argument of the command on its line; it is a
+    // pattern only on a line whose one command is an assignment (a pattern
+    // list), a `=~` test, or a call to a function of this text that does not
+    // run its arguments, and search-command arguments are removed whatever
+    // this says. In a program, a string is a pattern unless code near it, or
+    // code that its assignment feeds, runs it.
+    const keepStrings =
+      runs[i] ||
+      feeds[i] ||
+      (calls !== undefined
+        ? !assigns[i] && !calls.local[i] && !shellPatternTest(raw)
+        : i - lastRunner <= RUNNER_BEFORE || nextRunner[i] - i <= RUNNER_AFTER);
     const line: CodeLine = { n: firstLine + i, text: raw, code };
     all.push(line);
-    const plainText = withoutPatterns(raw, language, !continued, nearRunner);
-    const plainCode = language === 'shell' ? plainText : withoutPatterns(code, language, false, nearRunner);
+    const plainText = withoutPatterns(raw, language, !continued, keepStrings, perl);
+    const plainCode = language === 'shell' ? plainText : withoutPatterns(code, language, false, keepStrings, perl);
     if (plainText === raw && plainCode === code) {
       behavior.push(line);
       continue;
@@ -393,11 +759,13 @@ function escapeRegExp(text: string): string {
 /** A shell by name. After a word boundary this is enough: `\b` also matches before `sh` in `/bin/sh`. */
 const SHELL_NAME = String.raw`(?:ba|z|da|k|c|tc)?sh\b`;
 /**
- * A shell, optionally by path (`/usr/bin/bash`), for use after a pipe or a
- * command boundary. The path is bounded by segments so that a long run of
- * slashes cannot make a match quadratic.
+ * A shell, optionally by path (`/usr/bin/bash`, `/./././bin/sh`), for use
+ * after a pipe or a command boundary. A path segment stops at a command
+ * boundary character, so a path that starts at each boundary of a line never
+ * overlaps another and matching stays linear without a bound on its length.
  */
-const SHELL_PATH = String.raw`(?:(?:\/[^\s\/]{0,128}){0,32}\/)?`;
+const PATH_SEGMENT = String.raw`[^\s\/;&|()<>"'\x60]*`;
+const SHELL_PATH = String.raw`(?:(?:\/${PATH_SEGMENT})*\/)?`;
 const SHELL_WORD = String.raw`${SHELL_PATH}${SHELL_NAME}`;
 
 const REVERSE_SHELL_LINE: RegExp[] = [
@@ -410,7 +778,7 @@ const REVERSE_SHELL_LINE: RegExp[] = [
   // socat tcp:host:port exec:/bin/sh
   /\bsocat\b[^\n]{0,200}\b(?:exec|system):[^\n]{0,40}\b(?:sh|bash|zsh|cmd|powershell)\b/i,
   // telnet host port | /bin/sh | telnet host port
-  /\btelnet\b[^\n]{0,80}\|\s*(?:(?:\/[^\s/]{0,128}){0,32}\/)?(?:ba)?sh\b[^\n]{0,20}\|\s*telnet\b/,
+  new RegExp(String.raw`\btelnet\b[^\n]{0,80}\|\s*${SHELL_PATH}(?:ba)?sh\b[^\n]{0,20}\|\s*telnet\b`),
   // php -r '$s=fsockopen(...);exec("/bin/sh -i <&3 >&3 2>&3");'
   /\bfsockopen\s*\([^\n]{0,200}\b(?:sh|bash)\b/,
   // powershell TCP client piped into Invoke-Expression
@@ -659,6 +1027,32 @@ const LAUNCHER =
   String.raw`(?:start|START|Start-Process|open|xdg-open|wine|rundll32|regsvr32|msiexec\s+\/i|cmd(?:\.exe)?\s+\/c|powershell(?:\.exe)?(?:\s+-File)?|bash|sh|python[0-9.]*|node|chmod\s+\+x|sys\.executable)`;
 
 /** Python / JavaScript: fetch from the network, write a file, and make it executable or run it. */
+interface Written {
+  target: string;
+  line: CodeLine;
+}
+
+interface CallSite {
+  index: number;
+  chmod: boolean;
+  /** A process call whose first argument is a command string. */
+  command: boolean;
+  /** A chmod whose mode makes the file executable. */
+  executable: boolean;
+  argument?: { at: number; quote: string; f: boolean };
+}
+
+const CALL_SITE = new RegExp(String.raw`(?<process>${PROCESS_CALL.source})\s*\(|(?<chmod>\b(?:os\.chmod|fs\.chmodSync|chmodSync|chmod))\s*\(`, 'g');
+/** A call's first argument up to the file it names: past `[`, a launcher element (`["bash", path]`), and the opening quote. */
+const FIRST_ARGUMENT = new RegExp(String.raw`\s*(?:\[\s*)?(?:(["']${LAUNCHER}["']\s*,\s*(?:["']\/c["']\s*,\s*)?))?(f?)(["']?)`, 'y');
+/** A launcher's word inside a command string: `start `, `bash `, `chmod +x `, with a concatenation or an opening quote. */
+const LAUNCHED = new RegExp(String.raw`\b${LAUNCHER}\s+(?:\\?["']\s*\+\s*)?\\?(?:f?(["']))?`, 'g');
+const EXECUTABLE_MODE = /S_IEXEC|S_IXUSR|S_IXGRP|S_IXOTH|0o?[0-7]?[1357][0-7]{2}\b|\b(?:493|511|448|457|365)\b/g;
+/** `{name}`, or a run of path or name characters. */
+const ARG_TOKEN = /\{([A-Za-z_][\w.]*)\}|([^\s"'`{}()[\],;+]+)/y;
+/** How far after a call's start its launcher word or mode may sit. */
+const CALL_REACH = 4000;
+
 const programDropper: Matcher = (lines) => {
   if (!lines.some((l) => NET_EXPR.test(l.text))) return undefined;
   const net = taint(lines).net;
@@ -683,68 +1077,83 @@ const programDropper: Matcher = (lines) => {
     if (writeBytes) written.push({ target: writeBytes[1], line });
   }
   if (written.length === 0) return undefined;
-  const byName = new Map<string, { target: string; line: CodeLine }[]>();
+  // The first write of each written name or quoted path.
+  const firstWrite = new Map<string, Written>();
+  const quotedPaths = new Map<string, string>();
   for (const w of written) {
     const key = w.target.replace(/^f(?=["'])/, '');
-    byName.set(key, [...(byName.get(key) ?? []), w]);
+    const seen = firstWrite.get(key);
+    if (seen === undefined || w.line.n < seen.line.n) firstWrite.set(key, w);
+    if (/^["']/.test(key)) quotedPaths.set(key.slice(1, -1), key);
   }
-  const tests = new Map<string, RegExp[]>();
-  const testsFor = (key: string): RegExp[] => {
-    let cached = tests.get(key);
-    if (cached === undefined) {
-      const name = escapeRegExp(key);
-      const ref = String.raw`(?:${name}(?![\w])|\{${name}\})`;
-      cached = [
-        new RegExp(String.raw`^\b(?:os\.chmod|fs\.chmodSync|chmodSync|chmod)\s*\(\s*${ref}[^\n]{0,200}(?:S_IEXEC|S_IXUSR|S_IXGRP|S_IXOTH|0o?[0-7]?[1357][0-7]{2}\b|\b(?:493|511|448|457|365)\b)`),
-        // The written file is the program a process call starts: its first
-        // argument, or the word after a launcher (an interpreter, `start`, `open`).
-        new RegExp(
-          String.raw`^${PROCESS_CALL.source}\s*\(\s*(?:\[\s*)?(?:f?["'][^\n]{0,300}?\b${LAUNCHER}\s+\\?["']?|["']${LAUNCHER}["']\s*,\s*(?:["']\/c["']\s*,\s*)?)?(?:f?["'])?${ref}`,
-        ),
-      ];
-      tests.set(key, cached);
-    }
-    return cached;
+  let found: Written | undefined;
+  const take = (w: Written | undefined): void => {
+    if (w !== undefined && (found === undefined || w.line.n < found.line.n)) found = w;
   };
-  // Only the start of each chmod or process call can name the file it acts on;
-  // each test is anchored at the call that starts the window.
-  const callSite = new RegExp(String.raw`${PROCESS_CALL.source}\s*\(|\b(?:os\.chmod|fs\.chmodSync|chmodSync|chmod)\s*\(`, 'g');
-  let found: { target: string; line: CodeLine } | undefined;
-  const improves = (key: string): boolean => byName.get(key)!.some((w) => found === undefined || w.line.n < found.line.n);
-  const quotedKeys = [...byName.keys()].filter((key) => /^["']/.test(key));
-  const WINDOW = 600;
+  /** A written name: the name itself, or a dotted name that starts with it (`path.name`). */
+  const byName = (ref: string): void => {
+    const name = /^[A-Za-z_][\w.]*/.exec(ref)?.[0];
+    if (name === undefined) return;
+    let dot = -1;
+    for (let parts = 0; parts < 8; parts++) {
+      dot = name.indexOf('.', dot + 1);
+      take(firstWrite.get(dot < 0 ? name : name.slice(0, dot)));
+      if (dot < 0) break;
+    }
+  };
+  const byPath = (ref: string): void => {
+    const key = quotedPaths.get(ref);
+    if (key !== undefined) take(firstWrite.get(key));
+  };
+  /**
+   * The file a call's argument names, read at `at`: a name, an f-string's
+   * `{name}`, or a quoted path. Inside a command string (`inCommand`), a bare
+   * word may also be a path.
+   */
+  const argument = (text: string, at: number, quote: string, f: boolean, inCommand = false): void => {
+    ARG_TOKEN.lastIndex = at;
+    const token = ARG_TOKEN.exec(text);
+    if (token === null) return;
+    if (token[1] !== undefined) {
+      if (f || quote === '') byName(token[1]);
+    } else if (quote === '') {
+      byName(token[2]);
+      if (inCommand) byPath(token[2]);
+    } else if (!f && (inCommand || text[at + token[2].length] === quote)) {
+      byPath(token[2]);
+    }
+  };
   const stmts = statements(lines);
   for (const st of stmts) {
-    // Where each written name occurs in the statement (a name, a part of a
-    // dotted name, or a quoted path), in order. Each call site then checks
-    // only the names inside its window, once each.
-    const occurrences: { index: number; key: string }[] = [];
-    for (const m of st.text.matchAll(/[A-Za-z_][\w.]*/g)) {
-      if (byName.has(m[0])) occurrences.push({ index: m.index, key: m[0] });
-      if (!m[0].includes('.')) continue;
-      let at = m.index;
-      for (const part of m[0].split('.')) {
-        if (part !== m[0] && byName.has(part)) occurrences.push({ index: at, key: part });
-        at += part.length + 1;
+    const text = st.text;
+    // Only the start of each chmod or process call can name the file it acts
+    // on: its first argument, a launcher's word in the command string it
+    // starts with (`f"start {path}"`), or the mode a chmod gives.
+    const sites: CallSite[] = [];
+    for (const call of text.matchAll(CALL_SITE)) {
+      const site: CallSite = { index: call.index, chmod: call.groups!.chmod !== undefined, command: false, executable: false };
+      sites.push(site);
+      const at = call.index + call[0].length;
+      FIRST_ARGUMENT.lastIndex = at;
+      const first = FIRST_ARGUMENT.exec(text)!;
+      site.command = first[1] === undefined && first[3] !== '';
+      if (site.chmod) site.argument = { at: at + first[0].length, quote: first[3], f: first[2] === 'f' };
+      else argument(text, at + first[0].length, first[3], first[2] === 'f');
+    }
+    if (sites.length === 0) continue;
+    // Launcher words and modes belong to the call before them.
+    for (const [events, chmod] of [[LAUNCHED, false], [EXECUTABLE_MODE, true]] as const) {
+      let s = -1;
+      for (const m of text.matchAll(events)) {
+        while (s + 1 < sites.length && sites[s + 1].index <= m.index) s++;
+        const site = sites[s];
+        if (site === undefined || site.chmod !== chmod || m.index - site.index > CALL_REACH) continue;
+        if (chmod) site.executable = true;
+        else if (site.command) argument(text, m.index + m[0].length, m[1] ?? '', m[1] !== undefined && m[0].endsWith(`f${m[1]}`), true);
       }
     }
-    for (const key of quotedKeys) {
-      for (let at = st.text.indexOf(key); at >= 0; at = st.text.indexOf(key, at + 1)) occurrences.push({ index: at, key });
-    }
-    if (occurrences.length === 0) continue;
-    occurrences.sort((a, b) => a.index - b.index);
-    let first = 0;
-    for (const call of st.text.matchAll(callSite)) {
-      while (first < occurrences.length && occurrences[first].index < call.index) first++;
-      const window = st.text.slice(call.index, call.index + WINDOW);
-      const tried = new Set<string>();
-      for (let j = first; j < occurrences.length && occurrences[j].index < call.index + WINDOW; j++) {
-        const key = occurrences[j].key;
-        if (tried.has(key)) continue;
-        tried.add(key);
-        if (!improves(key) || !testsFor(key).some((re) => re.test(window))) continue;
-        for (const w of byName.get(key)!) if (found === undefined || w.line.n < found.line.n) found = w;
-      }
+    for (const site of sites) {
+      if (site.chmod && site.executable && site.argument) argument(text, site.argument.at, site.argument.quote, site.argument.f);
     }
   }
   if (found) return { line: found.line, detail: found.target };
@@ -1103,7 +1512,7 @@ function firstHit(ruleId: string, matchers: [string, Matcher][], lines: CodeLine
  * only once patterns are put back is a warning.
  */
 export function detectThreats(text: string, relFile: string, context: string, language: ScriptLanguage, options: ThreatOptions = {}): Finding[] {
-  const { all, behavior, differs } = codeLines(text, language, options.firstLine ?? 1);
+  const { all, behavior, differs } = codeLines(text, language, options.firstLine ?? 1, options.dialect);
   if (all.length === 0) return [];
   const hits: Hit[] = [];
   for (const [ruleId, matchers] of SIGNAL_RULES) {
@@ -1142,8 +1551,17 @@ export function detectThreats(text: string, relFile: string, context: string, la
 
 const MODEL_TEXT_EXT = new Set(['.md', '.markdown', '.mdx', '.txt', '.rst']);
 
+function fenceInfoWord(info: string): string {
+  return info.trim().split(/[\s{]/)[0].toLowerCase();
+}
+
+function fenceDialect(info: string): Dialect | undefined {
+  const lang = fenceInfoWord(info);
+  return lang === 'perl' || lang === 'pl' ? 'perl' : lang === 'ruby' || lang === 'rb' ? 'ruby' : undefined;
+}
+
 function fenceLanguage(info: string): ScriptLanguage {
-  const lang = info.trim().split(/[\s{]/)[0].toLowerCase();
+  const lang = fenceInfoWord(info);
   if (/^(js|javascript|ts|typescript|jsx|tsx|mjs|cjs|node|java|c|cpp|c\+\+|go|rust|rs|swift|kotlin|php|csharp|cs)$/.test(lang)) return 'slash';
   if (/^(py|python|python3|ipython|pycon|rb|ruby|perl|pl|ps1|powershell|pwsh|yaml|yml|toml|r)$/.test(lang)) return 'hash';
   return 'shell';
@@ -1259,7 +1677,8 @@ function zipHasEncryptedEntry(buf: Buffer): boolean {
   // and different tools read different ones.
   let complete = true;
   let records = 0;
-  for (let end = buf.lastIndexOf(ZIP_END); end >= 0 && records < 64; end = end > 0 ? buf.lastIndexOf(ZIP_END, end - 1) : -1) {
+  let end = buf.lastIndexOf(ZIP_END);
+  for (; end >= 0 && records < 64; end = end > 0 ? buf.lastIndexOf(ZIP_END, end - 1) : -1) {
     records++;
     if (end + 22 > buf.length) {
       complete = false;
@@ -1276,6 +1695,8 @@ function zipHasEncryptedEntry(buf: Buffer): boolean {
     }
     if (seen === 0 || seen !== count) complete = false;
   }
+  // More end records than were read: the rest are checked record by record.
+  if (end >= 0) complete = false;
   if (records > 0 && complete) return false;
   // A central directory that cannot be read (zip64, damaged, or a stray end
   // signature in data): look at every record header.
@@ -1443,7 +1864,12 @@ export function threatsCheck(ctx: CheckContext): Finding[] {
     for (const block of blocks) {
       const example = cautionaryContext(textLines, block, inCode, body);
       findings.push(
-        ...detectThreats(block.text, entry.rel, 'code block', block.language, { firstLine: block.firstLine, mention, example }),
+        ...detectThreats(block.text, entry.rel, 'code block', block.language, {
+          firstLine: block.firstLine,
+          mention,
+          example,
+          dialect: fenceDialect(block.fence.info),
+        }),
       );
     }
   }

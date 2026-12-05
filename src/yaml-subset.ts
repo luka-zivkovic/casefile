@@ -19,33 +19,73 @@ interface Line {
   skip: boolean;
 }
 
-/** Cut a trailing comment: a `#` at the start or after whitespace, outside quotes. */
+/** Cut a trailing comment: a `#` at the start or after whitespace, outside quotes. Linear. */
 function stripComment(raw: string): string {
   let quote: string | null = null;
+  /** The last character before `i` that is not whitespace. */
+  let last = '';
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
     if (quote !== null) {
       if (quote === '"' && ch === '\\') i++;
-      else if (ch === quote) quote = null;
+      else if (ch === quote) {
+        quote = null;
+        last = ch;
+      }
       continue;
     }
     if (ch === '"' || ch === "'") {
       // A quote opens a scalar only at its start; inside a plain scalar it is a character.
-      const before = raw.slice(0, i).trimEnd();
-      if (before === '' || /[:\-[{,]$/.test(before)) quote = ch;
+      if (last === '' || ':-[{,'.includes(last)) quote = ch;
     } else if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]))) {
       return raw.slice(0, i);
     }
+    if (!/\s/.test(ch)) last = ch;
   }
   return raw;
 }
 
-const KEY = /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s"'#[\]{},&*!|>%@`?:-][^:]*?|-[^\s:][^:]*?)\s*:(?:\s+(.*))?$/;
+/** YAML line breaks: CR LF, LF, or a lone CR. */
+const LINE_BREAK = /\r\n|\r|\n/;
 
+/** Index of the quote that closes a quoted scalar opened at `from`, or -1. Linear. */
+function quoteEnd(text: string, from: number): number {
+  const quote = text[from];
+  for (let i = from + 1; i < text.length; i++) {
+    if (quote === '"' && text[i] === '\\') i++;
+    else if (text[i] === quote) {
+      if (quote === "'" && text[i + 1] === "'") i++;
+      else return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * A mapping key and its value text: a quoted key, or a plain key up to the
+ * first `:`, which must be followed by whitespace or end the line. Linear.
+ */
 function keyOf(text: string): [string, string] | undefined {
-  const m = KEY.exec(text);
-  if (!m) return undefined;
-  return [unquote(m[1]), (m[2] ?? '').trim()];
+  let colon: number;
+  let key: string;
+  const first = text[0];
+  if (first === '"' || first === "'") {
+    const close = quoteEnd(text, 0);
+    if (close < 0) return undefined;
+    colon = close + 1;
+    while (colon < text.length && /\s/.test(text[colon])) colon++;
+    if (text[colon] !== ':') return undefined;
+    key = unquote(text.slice(0, close + 1));
+  } else {
+    if (first === undefined || /[\s#[\]{},&*!|>%@`?:]/.test(first)) return undefined;
+    if (first === '-' && (text.length < 2 || /[\s:]/.test(text[1]))) return undefined;
+    colon = text.indexOf(':');
+    if (colon < 0) return undefined;
+    key = text.slice(0, colon).trimEnd();
+  }
+  const value = text.slice(colon + 1);
+  if (value !== '' && !/^\s/.test(value)) return undefined;
+  return [key, value.trim()];
 }
 
 function isItem(text: string): boolean {
@@ -241,7 +281,7 @@ class Reader {
   private depth = 0;
 
   constructor(text: string) {
-    this.lines = text.split(/\r?\n/).map((raw) => {
+    this.lines = text.split(LINE_BREAK).map((raw) => {
       const lead = /^[ \t]*/.exec(raw)![0];
       const text = stripComment(raw).trim();
       if (lead.includes('\t') && text !== '') throw new Unsupported();
@@ -367,8 +407,10 @@ export function parseYamlSubset(text: string): unknown {
  * reader does not follow (a complex key, a merge key, a flow mapping, an
  * anchor, alias, or tag).
  */
+const OPAQUE_LINE = /^(?:\?(?:\s|$)|[{[!%]|[&*]\S|<<\s*:)/;
+
 export function frontmatterValue(text: string, key: string): { value: unknown; line: number } | { unreadable: true; line: number } | undefined {
-  const lines = text.split(/\r?\n/);
+  const lines = text.split(LINE_BREAK);
   if (lines.length === 0 || lines[0].trim() !== '---') return undefined;
   let end = -1;
   for (let i = 1; i < lines.length; i++) {
@@ -384,18 +426,32 @@ export function frontmatterValue(text: string, key: string): { value: unknown; l
   if (top < 0) return undefined;
   let start = -1;
   let opaque = -1;
+  /** The quote of a top-level quoted value that continues onto later lines. */
+  let open: string | null = null;
   for (let i = 1; i < end; i++) {
+    if (open !== null) {
+      // Inside a quoted value: skip to the line that closes it.
+      const close = quoteEnd(open + lines[i], 0);
+      if (close >= 0) open = null;
+      continue;
+    }
     if (!content(i) || lines[i].length - lines[i].trimStart().length !== top) continue;
     const line = stripComment(lines[i]).trim();
     if (isItem(line)) continue;
-    let found: string | undefined;
+    let entry: [string, string] | undefined;
     try {
-      found = keyOf(line)?.[0];
+      entry = keyOf(line);
     } catch (error) {
       if (!(error instanceof Unsupported)) throw error;
     }
-    if (found === undefined || found === '<<' || /^[?{[&*!%]/.test(line)) {
-      if (found === undefined && !/^[?{[&*!%]/.test(line)) continue; // a stray line Claude Code's reader would reject too
+    const value = entry?.[1] ?? '';
+    if ((value.startsWith('"') || value.startsWith("'")) && quoteEnd(value, 0) < 0) open = value[0];
+    const found = entry?.[0];
+    // A construct this reader does not follow: a complex key, a flow
+    // collection, an anchor, an alias, a tag, a directive, or a merge key.
+    // Any other line that is not a key is one Claude Code's reader rejects too.
+    if (found === undefined || found === '<<' || OPAQUE_LINE.test(line)) {
+      if (found === undefined && !OPAQUE_LINE.test(line)) continue;
       if (opaque < 0) opaque = i;
       continue;
     }
