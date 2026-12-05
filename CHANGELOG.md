@@ -11,6 +11,63 @@ All notable changes to Casefile are recorded here.
   output. The next release bumps the package, tool, plugin, and action
   versions together.
 
+- Every auto-run surface is now analyzed or reported as a coverage gap.
+  Discovery resolves every `marketplace.json` entry: local sources (any path,
+  `metadata.pluginRoot`, `"./"`) are scanned, and remote, command, missing,
+  outside, and unrecognized sources become `scan/marketplace-source-*`
+  findings that fail `--strict`. Unpinned remote sources are flagged
+  (`supplychain/unpinned-marketplace-source`).
+- New surface analysis reads:
+  - hooks from every declaring location (inline or by path in
+    `plugin.json`, marketplace entries, settings);
+  - MCP and LSP servers;
+  - settings commands and permission bypasses;
+  - `!` shell steps in commands and skills;
+  - command and agent tool grants;
+  - `package.json` scripts.
+
+  Each command runs through the line rules and runtime-fetch pinning analysis
+  (`supplychain/unpinned-runtime-fetch`). An unparseable configuration file is
+  a coverage gap (`scan/manifest-unparseable`).
+- Report identity and coverage fixes:
+  - only the root `.git` is excluded from the walk, so nested git metadata is
+    hashed, analyzed, and reported (`supplychain/nested-git-metadata`);
+  - the root folder name no longer affects findings or report identity;
+  - comment lines are skipped only in languages where they are comments.
+
+  These change report identities, so existing locks report drift.
+- New deterministic behavior signals for code that runs (bundled scripts,
+  manifest and command shell steps, and fenced code blocks in model-facing
+  markdown):
+  - reverse shells and tunnel connections;
+  - download-and-execute, including split downloads and Python or JavaScript
+    droppers;
+  - execution of fetched or decoded code;
+  - credentials or an environment snapshot reaching an upload call;
+  - host-identity beacons;
+  - crypto miners;
+  - persistence that installs a payload;
+  - setuid and sudoers privilege escalation;
+  - encryption across the home directory;
+  - fork bombs;
+  - capture and paste endpoints, and public raw-IP URLs.
+
+  File signals cover password-protected zip archives, Python bytecode without
+  source, and whitespace padding in model-facing text. A match only in a
+  detection pattern, a human-facing document, or a code block presented as an
+  example to avoid is a warning.
+- Severity recalibration:
+  - structural and missing-resource findings are warnings;
+  - injection override phrases stay critical in plain prose, while quoted,
+    fenced, documentary, and concealment-phrase matches are warnings;
+  - shell download text inside JavaScript or Python source is critical only
+    beside an exec call.
+- Policy `path` entries now match whole path segments (`scripts` no longer
+  matches `scripts-old/`). A `--config` policy read from inside the scanned
+  artifact adds an unsuppressible `scan/policy-inside-artifact` finding.
+- Added ADR-0004 (Proposed): a capability manifest and capability-diff
+  verification. It is not implemented.
+
 - Renamed the sibling evaluator-evidence product Coeval to Rubrist in
   `PRODUCT.md`, `AGENTS.md`, and the vendored glossary and implementation
   batches (owner decision, 2026-09-22). Casefile's name, CLI, and outputs are

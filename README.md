@@ -36,11 +36,11 @@ Casefile reads the bytes of an agent capability and **never runs them**. From th
 | **Executes scanned code** | **Never.** Hooks, scripts, imports, installers, and commands in the artifact are read, not run |
 | **Reproducible** | Same readable bytes, policy, and coverage evidence produce the same content hash, findings, and report identity regardless of path or time |
 | **Lock and verify** | `lock` records the approved state; `verify` classifies later drift in artifact bytes, policy, individual findings, report identity, and tool/report version |
-| **Explicit gaps** | Unreadable, invalid UTF-8, oversized, or skipped files are reported as findings; `--strict` fails closed |
+| **Explicit gaps** | Unreadable, invalid UTF-8, oversized, or skipped files, unparseable configuration, and marketplace sources that were not analyzed are reported as findings; `--strict` fails closed |
 | **Operator-owned policy** | Suppressions come from a policy you pass with `--config`, never from the artifact by default; the artifact cannot weaken its own scan |
 | **Produces** | Human-readable reports, deterministic JSON, SARIF 2.1.0, and a composite GitHub Action |
 | **Scans** | Skills, plugins, and marketplace roots |
-| **Finds** | Suspicious hooks, secret access, network calls, injection patterns, unsafe filesystem behavior, supply-chain issues, and structural problems |
+| **Finds** | Hooks, MCP and LSP servers, and other commands that run automatically; behavior such as reverse shells, download-and-execute, and credential exfiltration; secret access, network calls, injection patterns, unsafe filesystem behavior, supply-chain issues, and structural problems |
 | **Runtime** | Node.js 20 or newer |
 
 ### Casefile is not
@@ -112,7 +112,7 @@ The default gate exits with code `1` when a critical finding is present. Tighten
 casefile scan ./plugin --strict --fail-on warning
 ```
 
-`--strict` fails closed when Casefile cannot completely analyze a file—for example, because it is unreadable, invalid UTF-8, oversized for content analysis, or otherwise skipped.
+`--strict` fails closed when Casefile cannot completely analyze a file—for example, because it is unreadable, invalid UTF-8, oversized for content analysis, or otherwise skipped—or when a configuration file cannot be parsed or a marketplace entry's source cannot be analyzed.
 
 ### 2. Review machine-readable evidence
 
@@ -144,7 +144,7 @@ casefile lock ./plugin \
   --strict
 ```
 
-Keep the lock outside the scanned artifact. Every readable artifact byte except `.git` contributes to the artifact identity, so placing the lock inside would make it self-referential.
+Keep the lock outside the scanned artifact. Every readable artifact byte except the root `.git` directory contributes to the artifact identity, so placing the lock inside would make it self-referential.
 
 ### 4. Detect drift later
 
@@ -164,9 +164,11 @@ Pass a directory to `casefile scan <path>`. Casefile determines its type from th
 |---|---|---|
 | `SKILL.md` | Skill | The skill and its bundled resources |
 | `.claude-plugin/plugin.json` | Plugin | The plugin and all discovered skills |
-| `.claude-plugin/marketplace.json` or `plugins/*/` | Marketplace | Every discovered plugin |
+| `.claude-plugin/marketplace.json` or `plugins/*/` | Marketplace | Every plugin under `plugins/` and every marketplace entry with a local source |
 
-Everything below the artifact root except `.git` contributes to identity when readable, including generated and vendored directories. Eligible text files are also content-analyzed. Symlinks are recorded but never followed for content analysis.
+Everything below the artifact root except the root `.git` directory contributes to identity when readable, including generated and vendored directories and nested git metadata. Eligible text files are also content-analyzed. Symlinks are recorded but never followed for content analysis. The name of the root folder does not affect findings or identity.
+
+A marketplace entry whose source is remote (a git URL, GitHub repository, or package), a command, missing, outside the marketplace root, or unrecognized is not fetched or analyzed. Each one is reported as a `scan/marketplace-source-*` finding, which fails `--strict`. To cover such a plugin, check out its pinned source and scan that path.
 
 ## What Casefile checks
 
@@ -177,10 +179,14 @@ Every finding contains a rule ID, severity, message, relative file, and optional
 | `structural/*` | Invalid frontmatter, manifests, versions, names, or routing metadata |
 | `resources/*` | Missing references, path traversal, escaping symlinks, oversized skill bodies |
 | `quality/*` | Missing guardrails, unused bundled resources, weak routing descriptions |
-| `capability/*` | Shell hooks, network calls, secret reads, out-of-tree writes, destructive commands, download-and-execute behavior |
-| `supplychain/*` | Escaping symlinks, encoded payloads, unauditable binary files |
-| `injection/*` | Prompt-injection phrases, hidden imperatives, zero-width characters, bidi controls, Unicode tag characters |
-| `scan/*` | Incomplete hashing or analysis, invalid policy, unreadable input, truncated lines |
+| `capability/*` | Hooks declared in any location, MCP and LSP servers, settings commands and permission bypasses, `!` shell steps, tool grants, network calls, secret reads, out-of-tree writes, destructive commands, and behavior in code that runs (reverse shells, download-and-execute, execution of fetched or decoded code, credential exfiltration, host beacons, miners, persistence, privilege escalation, ransomware patterns, capture and paste endpoints, raw-IP URLs) |
+| `supplychain/*` | Escaping symlinks, encoded payloads, unauditable binary files, password-protected archives, Python bytecode without source, nested git metadata, install scripts, and runtime fetches or marketplace sources without an exact version, commit, or digest |
+| `injection/*` | Prompt-injection phrases, hidden imperatives, zero-width characters, bidi controls, Unicode tag characters, whitespace padding |
+| `scan/*` | Incomplete hashing or analysis, invalid policy, a policy read from inside the artifact, unparseable configuration, marketplace sources not analyzed, unreadable input, truncated lines |
+
+Commands are analyzed wherever Claude Code reads them: bundled scripts, hooks, MCP and LSP server commands, settings, `!` steps in commands and skills, `package.json` scripts, and fenced code blocks in model-facing markdown.
+
+Severity follows where a match sits. A behavior signal is critical in code that runs. The same match is a warning when it appears only in a detection pattern (for example a regex or a `grep` for the string), in a human-facing document such as `README.md`, or in a code block presented as an example to avoid. Structural and missing-resource problems are warnings.
 
 Untrusted text is sanitized before it appears in terminal output, so a scanned artifact cannot forge report lines or emit terminal escape sequences.
 
@@ -327,12 +333,12 @@ Operational requirements:
 
 - Protect the artifact, lock, `package.json`, `package-lock.json`, and workflow. Require designated `CODEOWNERS` approval on the final commit, dismiss stale approvals when any protected input changes, and prevent branch-protection bypass. A lock digest is a checksum, not a signature.
 - Generate and commit candidate locks locally; never regenerate or commit a trusted lock automatically in CI. Review the final artifact-and-lock diff in the same change.
-- Casefile hashes every readable artifact byte except `.git`, including generated and vendored files. Prefer the smallest independently reviewable artifact root. If the repository root is the artifact, scan a deterministic staging directory so the lock can remain in the protected repository, or store the lock in a separately protected repository or evidence store.
+- Casefile hashes every readable artifact byte except the root `.git` directory, including generated and vendored files and nested git metadata. Prefer the smallest independently reviewable artifact root. If the repository root is the artifact, scan a deterministic staging directory so the lock can remain in the protected repository, or store the lock in a separately protected repository or evidence store.
 - Content identity does not include POSIX file modes. Protect executable-bit changes through the same final-commit review and source-control checks.
 - Upgrade Casefile in a dedicated reviewed change: update the exact dependency, run the admission scan, inspect tool/report/finding drift from `verify --json`, and intentionally regenerate the lock.
 - The example gates only `./skills/example`. For several artifacts, maintain a protected inventory of artifact-to-lock pairs, repeat both checks at the highest supported artifact granularity (skill, plugin, or marketplace), and make CI fail when a newly discovered artifact is absent from that inventory. Merely repeating hardcoded commands can miss a newly added skill.
 
-Current limitation: strict mode promotes Casefile's named analysis gaps, not every opaque or unparsed input. Malformed hook JSON (`capability/hook-json-invalid`) remains a warning. `supplychain/binary-file` is a warning for unexpected extensions and info for expected media or font extensions. Review both warning and info findings explicitly; an extension-based classification is not proof that binary content is safe.
+Current limitation: strict mode promotes Casefile's named analysis gaps, not every opaque or unparsed input. A configuration file that is not valid JSON is a named gap (`scan/manifest-unparseable`); for a hook file it is also reported as `capability/hook-json-invalid`. `supplychain/binary-file` is a warning for unexpected extensions and info for expected media or font extensions. Review both warning and info findings explicitly; an extension-based classification is not proof that binary content is safe.
 
 ## Operator-owned policy
 
@@ -354,9 +360,11 @@ casefile scan ./plugin \
   --fail-on warning
 ```
 
-`ruleId` is required. `path` is an optional relative-path prefix, not a glob. Suppressed findings remain in the report as reviewed evidence but do not count toward the exit-code gate. Keys other than `ignore` (for example `$comment`) and entry keys other than `ruleId` and `path` (for example `reason`) are ignored, so a policy can carry its own documentation.
+`ruleId` is required. `path` is an optional relative path that matches that file or everything below it by whole path segments, so `scripts` matches `scripts/run.sh` but not `scripts-old/run.sh`. It is not a glob. Suppressed findings remain in the report as reviewed evidence but do not count toward the exit-code gate. Keys other than `ignore` (for example `$comment`) and entry keys other than `ruleId` and `path` (for example `reason`) are ignored, so a policy can carry its own documentation.
 
 `casefile init [dir]` writes a documented starter `casefile.config.json` with an empty `ignore` list. It refuses to overwrite an existing file, and it never creates a lock: locks come only from `casefile lock` after review. Policy bytes are part of the report identity, so editing the policy is a reviewable change that `verify` reports as policy drift.
+
+A policy passed with `--config` from inside the scanned artifact still applies, but the report adds a `scan/policy-inside-artifact` finding that the policy cannot suppress, because a change to the artifact could also change its suppressions.
 
 Artifact-local `casefile.config.json` and legacy `skillguard.config.json` files are untrusted by default: they are hashed and reported, but they cannot weaken their own scan. `--trust-artifact-config` exists only for explicitly trusted legacy workflows.
 
@@ -451,7 +459,7 @@ Please report vulnerabilities through GitHub's private vulnerability reporting f
 |---|---|
 | [PRODUCT.md](./PRODUCT.md) | Authoritative product boundary and trust model |
 | [Glossary](./docs/glossary.md) | Shared product and evidence terminology |
-| [Architecture decisions](./docs/decisions/README.md) | Accepted design and claim-boundary decisions |
+| [Architecture decisions](./docs/decisions/README.md) | Accepted and proposed design and claim-boundary decisions |
 | [Protocol v1](./protocol/v1/README.md) | Public neutral-benchmark adapter protocol |
 | [CHANGELOG.md](./CHANGELOG.md) | Release history |
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | Development and contribution workflow |

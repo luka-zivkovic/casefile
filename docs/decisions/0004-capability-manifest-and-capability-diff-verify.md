@@ -1,0 +1,250 @@
+# ADR-0004: Capability manifest and capability-diff verification
+
+Status: **Proposed**
+
+Date: 2026-12-05
+
+Decision owner: Luka Živković (founder)
+
+This ADR proposes a direction. It is not binding until it is accepted. Do not
+build runtime behavior that depends on it before then. Each claim below is
+labeled **CURRENT** (true of the code or of an external source as observed on
+the date above), **TARGET** (what this ADR proposes), or **ASSUMPTION** (not
+yet verified).
+
+## Context
+
+**CURRENT — what Casefile records today.** A scan produces findings (rule ID,
+severity, file, line), a content hash, and a report identity. `casefile lock`
+records them. `casefile verify` reports `LockDrift` (`src/lock.ts`) in these
+categories:
+
+- artifact bytes;
+- policy;
+- tool version;
+- report version;
+- report identity;
+- findings added, removed, or changed.
+
+Any change to artifact bytes is drift. An operator who reviews an update gets
+two things: "the content changed" and a list of finding deltas. Each delta is
+keyed by rule and location. The scanner does not answer the question the
+reviewer actually has: *what can this artifact do now that it could not do
+before?*
+
+**CURRENT — the evidence already exists, but only as findings.** Since the
+auto-run surface work and the threat signals (commits `1e293a2` and
+`74d503b`), the scan reads what an artifact can do and emits it as separate
+findings:
+
+- hooks from every declaring location, with their event and their command or
+  URL (`capability/hook-shell-command`, `capability/hook-remote-call`);
+- MCP and LSP servers (`capability/mcp-server-command`,
+  `capability/mcp-remote-server`, `capability/lsp-server-command`);
+- settings commands and permission bypasses (`capability/settings-command`,
+  `capability/settings-permission-bypass`);
+- `!` shell steps and tool grants (`capability/command-shell-preprocess`,
+  `capability/allowed-tools`, `capability/broad-tools`);
+- package install scripts and runtime fetches together with their pin state
+  (`supplychain/install-script`, `supplychain/unpinned-runtime-fetch`,
+  `supplychain/runtime-package`);
+- network calls, secret reads, and writes outside the artifact
+  (`capability/network-call`, `capability/secret-env-read`,
+  `capability/write-outside-artifact`);
+- behavior signals such as persistence and privilege escalation.
+
+There is no normalized inventory. There is also no comparison by capability: a
+new hook and a reworded README look the same to `verify`, because both are
+byte drift.
+
+**CURRENT — an external comparison point.** Anthropic's official plugin
+marketplace repository (`anthropics/claude-plugins-official`) contains
+`.github/policy/schema.json`, observed at commit `0222014e`, dated
+2026-12-04. The schema asks a model-based reviewer for a verdict on changed
+external marketplace entries, with these fields:
+
+- `may_make_external_network_calls`;
+- `may_download_additional_software`;
+- one `hooks` entry per hook, in the form
+  `EVENT:path — gated|ungated — network:yes(host)|no`;
+- `has_broad_scope_hooks`;
+- `has_undisclosed_telemetry`;
+- `description_matches_behavior`;
+- `passes`, `summary`, and `violations`.
+
+The same repository tracks plugin commit bumps in `.github/bump-tracking.json`.
+It also has workflows that bump pinned SHAs and revert bumps that fail.
+
+**ASSUMPTION — what the comparison suggests.** That schema reflects what a
+marketplace reviewer wants to know about each update. Most of its questions
+have static answers:
+
+- network calls, and to which host;
+- whether the artifact downloads software;
+- which hooks exist, on which events, and how broadly they match.
+
+Two fields need judgment about intent or disclosure:
+`has_undisclosed_telemetry` and `description_matches_behavior`. The charter
+excludes judging LLM output and claiming author intent (`PRODUCT.md`,
+principles 1 and 6). A model-produced verdict therefore cannot be a Casefile
+output.
+
+**ASSUMPTION — where review cost sits.** For an operator, an artifact that has
+already been reviewed costs most when it is updated, not when it is first
+installed. Each SHA bump changes the bytes, so a byte-level lock fails, and
+the operator has to re-review the whole diff by hand.
+
+**CURRENT — charter fit.** `PRODUCT.md` lists "drift classification" as an
+output that Casefile owns, and "whether current bytes, policy, findings, and
+report identity match a trusted lock" as a decision Casefile makes. Classifying
+drift by capability refines an existing output; it adds no new decision.
+
+## Decision (proposed)
+
+### 1. Derive a capability manifest from static evidence (TARGET)
+
+The scan builds a deterministic capability manifest from the same analysis
+that produces findings. It adds no execution, no network access, and no model
+call. Each manifest entry has these fields:
+
+- `kind`: the type of capability (see the table below);
+- `subject`: what the capability applies to;
+- `attributes`: the details that matter when comparing entries;
+- `evidence`: one or more `{file, line, ruleId}` pointers to the findings that
+  support the entry.
+
+An entry with no supporting finding is not allowed.
+
+Initial kinds:
+
+| Kind | Subject | Attributes compared |
+|---|---|---|
+| `hook` | event + declaring file | matcher breadth (specific / wildcard / none), action type (command / URL), network host if literal |
+| `server` | MCP or LSP server name | transport, command or URL, pin state |
+| `network` | literal host, or `unknown` when the host is computed | scheme (HTTPS or plain HTTP), raw IP or not |
+| `runtime-fetch` | package, image, or URL | pin state (exact version, commit, digest, or unpinned) |
+| `shell` | grant or step | tool-grant pattern breadth, `!` preprocessing, permission bypass |
+| `secret-read` | credential store or environment pattern | — |
+| `write-outside` | target path class | — |
+| `persistence` / `privilege` | mechanism | — |
+| `opaque-content` | file | why it was not analyzed (binary, bytecode, encrypted archive, incomplete analysis) |
+
+Where a manifest field and an Anthropic schema field ask the same static
+question, they use the same terms:
+
+- the `network` kind covers `may_make_external_network_calls`;
+- the `runtime-fetch` kind covers `may_download_additional_software`;
+- the `hook` matcher breadth covers `gated|ungated` and
+  `has_broad_scope_hooks`.
+
+The manifest stays a record of static evidence, not a verdict. No field claims
+that something is absent: the report says "not observed by static analysis"
+and keeps `opaque-content` entries visible.
+
+### 2. Record the manifest in the report and the lock (TARGET)
+
+The manifest becomes a report section, included in report identity. `casefile
+lock` stores it. Text output gives a short capability summary before the
+findings.
+
+### 3. Classify capability drift in `verify` (TARGET)
+
+`verify` adds a `capabilities` drift class with three lists:
+
+- **added:** a new kind or subject, such as a new hook, server, or host;
+- **removed:** a kind or subject that no longer appears;
+- **widened:** a compared attribute moved toward more access, such as a
+  matcher that became a wildcard, a fetch that became unpinned, a host that
+  moved from HTTPS to HTTP or to a raw IP, a broader tool grant, or a file
+  that became opaque.
+
+The order from narrower to wider access is fixed per attribute and covered by
+tests.
+
+Any byte change still fails `verify`; the exit code and gate do not change.
+The capability class is extra evidence attached to that failure, available in
+text and JSON. CI can then route the failure: content-only drift can go to a
+fast re-lock, while widened capabilities go to a security owner.
+
+### 4. Measure it with a development judge only (TARGET, under ADR-0001)
+
+A development harness outside the product replays historical plugin SHA bumps
+from the official marketplace's bump tracking. It checks out each old and new
+commit, scans both, and measures:
+
+- how many updates add or widen capabilities;
+- whether the diff is stable across paths and repeated runs.
+
+The harness clones repositories itself. Casefile never fetches. Results are
+development regression evidence under ADR-0001 and are not public claims.
+
+**ASSUMPTION:** the bump history and the referenced commits remain
+retrievable.
+
+### Out of charter (not proposed)
+
+- Enforcing the manifest at runtime: sandboxing, permission prompts, hook
+  interception, or MCP proxying (`PRODUCT.md`, "Decisions Casefile does not
+  make").
+- Fields that need a model or an intent judgment, such as undisclosed
+  telemetry or whether a description matches behavior.
+- Executing an artifact to observe its capabilities. That belongs to the
+  separate dynamic-execution product.
+- Accepting an update automatically because its capabilities did not change.
+  Static analysis has false negatives, so "no capability change" is not proof
+  that nothing changed.
+
+## Open questions for the decision owner
+
+1. **Remote marketplace sources.** CURRENT: remote, command, and unrecognized
+   marketplace sources are `scan/marketplace-source-*` coverage gaps that fail
+   `--strict`. The capability diff matters most for exactly these
+   third-party, SHA-pinned plugins. Options:
+   - (a) The operator checks out each source and passes local paths (no
+     change to Casefile).
+   - (b) Casefile fetches sources pinned to an exact commit, as an explicit
+     opt-in.
+
+   Option (b) adds network access to the scan path, which `PRODUCT.md` does
+   not address. This ADR recommends (a) and leaves (b) as its own decision.
+2. **Report version.** ADR-0003 restarts formats at v1 for the launch baseline.
+   Should the manifest ship inside v1, if this ADR is accepted before the
+   first release, or in v2?
+3. **Declared versus observed capabilities.** ASSUMPTION: Claude Code
+   manifests do not currently let an author declare network or filesystem
+   capabilities. If a declaration field appears, comparing declared with
+   observed capabilities would be a later step and is not proposed here.
+4. **Auto-accept.** Should a separate, explicit operator opt-in ever let
+   `verify` pass when only bytes changed? If so, it would need at least:
+   `--strict`, no new incomplete-analysis findings, an unchanged finding set,
+   and an unchanged manifest. This ADR does not propose it.
+
+## Implementation (only after acceptance)
+
+1. A capability module that builds the manifest from the findings and the
+   surfaces model. It adds no new detection rules.
+2. Report field, text summary, and JSON output, with deterministic ordering
+   and path-independent subjects.
+3. A lock field, and capability drift classification in `verify`.
+4. Tests for each kind:
+   - added, removed, widened, and narrowed cases;
+   - the same artifact at two paths produces an identical manifest;
+   - every manifest entry has evidence;
+   - opaque content always appears in the manifest.
+5. The development replay harness under `scripts/` or `benchmarks/`, outside
+   the published package.
+
+## Consequences
+
+- Re-review focuses on what an update can now do, using the questions
+  marketplace reviewers already ask, answered from reproducible static
+  evidence.
+- The manifest inherits every gap in static extraction. Hosts built at
+  runtime, obfuscated code, and unsupported languages can hide a capability.
+  Calling them "observed" and keeping `opaque-content` and
+  incomplete-analysis entries visible is required. Without that, readers will
+  treat the manifest as a complete permission list.
+- The report and lock schemas grow, and each new detection surface has to
+  decide whether it adds a manifest kind.
+- Byte-level verification stays the gate, so existing locks and CI keep
+  their meaning.
