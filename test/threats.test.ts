@@ -751,6 +751,8 @@ describe('review regressions: seventh pass', () => {
       `echo "${split}" | sed -n p | at now\n`,
       `ssh host "${split}" | awk '{print}'\n`,
       `echo x | sed 's#.*#${split}#e'\n`,
+      `sed 'e ${split}' f\n`,
+      `bash <<EOF\nsed '1e ${split}' f\nEOF\n`,
       `awk 'BEGIN{c="sh"; print "${split}" | c}'\n`,
       `perl -ne 'open(P, "|sh"); print P "${split}"' f\n`,
       `ruby -ne 'spawn("${split}")' f\n`,

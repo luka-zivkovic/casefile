@@ -889,10 +889,11 @@ function textToolLine(raw: string): boolean {
 /**
  * A text tool's program that runs commands: `system(...)`, `popen`, `exec`,
  * `spawn`, `qx`, `%x`, `Open3`, backticks, `getline` from a command, awk's
- * `print ... | cmd`, Perl's `open(F, "|cmd")`, and sed's `e` flag.
+ * `print ... | cmd` and `|&`, Perl's `open(F, "|cmd")`, and sed's `e` flag
+ * and `e` command.
  */
 const TEXT_TOOL_RUNS =
-  /\bsystem\s*\(|\b(?:popen|exec|qx|spawn|syscall)\b|\bOpen3\b|\bIO\.popen\b|%x|\|\s*getline\b|\|\s*["']|\x60|\bprintf?\b[^;}\n]{0,300}?\|\s*[\w$"']|\bopen\s*\([^)\n]{0,200}["']\s*\||[\/#|!,:@]\s*[gpIiMm0-9]*e[gpIiMm0-9]*\s*['";}]/;
+  /\bsystem\s*\(|\b(?:popen|exec|qx|spawn|syscall)\b|\bOpen3\b|\bIO\.popen\b|%x|\|\s*getline\b|\|\s*["']|\|&|\x60|\bprintf?\b[^;}\n]{0,300}?\|\s*[\w$"']|\bopen\s*\([^)\n]{0,200}["']\s*\||[\/#|!,:@]\s*[gpIiMm0-9]*e[gpIiMm0-9]*\s*['";}]|(?:['";{]|\d|\$)\s*e(?:\s|['";}]|$)/;
 
 /**
  * The variables a shell line hands to a program that may run them: those of
