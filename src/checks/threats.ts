@@ -620,8 +620,36 @@ const RUNNER_AFTER = 3;
 const RUNNER_ARGUMENT_LINES = 50;
 /** A line that opens a function body: `=> {`, `function (...) {`, `do |x|`, `sub {`, `lambda`. */
 const FUNCTION_BODY = /=>\s*\{|\bfunction\b[^{\n]{0,200}\{|\bdo(?:\s*\|[^|\n]{0,200}\|)?\s*$|\bsub\s*\{/;
-/** The word after `<<` that ends a here-document: `EOF`, `-'EOF'`, `"EOF"`, `\EOF`. */
-const HEREDOC_WORD = /-?\s*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([A-Za-z_][\w.-]*))/y;
+/** A shell by name, as a here-document's command. */
+const SHELL_HEAD = /^(?:ba|z|da|k|c|tc|mk|y)?sh$/;
+
+/**
+ * The word after `<<` that ends a here-document, as bash reads it: up to a
+ * blank or a metacharacter, with its quotes removed (`'EOF'`, `E"O"F`,
+ * `\EOF`). Linear.
+ */
+function heredocWord(raw: string, from: number): string {
+  let i = from;
+  if (raw[i] === '-') i++;
+  while (raw[i] === ' ' || raw[i] === '\t') i++;
+  let word = '';
+  while (i < raw.length && !/[\s;&|<>()]/.test(raw[i])) {
+    const ch = raw[i];
+    if (ch === "'" || ch === '"') {
+      const close = raw.indexOf(ch, i + 1);
+      if (close < 0) return '';
+      word += raw.slice(i + 1, close);
+      i = close + 1;
+    } else if (ch === '\\') {
+      word += raw[i + 1] ?? '';
+      i += 2;
+    } else {
+      word += ch;
+      i++;
+    }
+  }
+  return word;
+}
 
 /**
  * Where a shell line opens a here-document, and its terminator: the first
@@ -658,9 +686,8 @@ function heredocStart(raw: string): { index: number; terminator: string } | unde
         while (raw[i + 1] === '<') i++;
         continue;
       }
-      HEREDOC_WORD.lastIndex = i + 2;
-      const m = HEREDOC_WORD.exec(raw);
-      if (m) return { index: i, terminator: m[1] ?? m[2] ?? m[3] };
+      const terminator = heredocWord(raw, i + 2);
+      if (terminator !== '') return { index: i, terminator };
       i++;
     }
   }
@@ -800,21 +827,61 @@ function textToolSegment(text: string): boolean {
   return false;
 }
 
+/** Commands that only print their arguments. */
+const PRINTERS = new Set(['echo', 'printf', 'logger']);
+
+/**
+ * Whether segment `k` hands what it prints to nothing: a printer whose
+ * output goes to the terminal, a log, or a pipe into a filter, a text tool,
+ * or a search, not into a file or a program.
+ */
+function printsOnly(segments: ShellSegment[], k: number, reaches: boolean[]): boolean {
+  const command = commandHead(segments[k].text);
+  return command !== undefined && PRINTERS.has(command.head) && !writesFile(segments[k].text) && !reaches[k];
+}
+
+/** A redirect of a shell segment's output into a file. */
+function writesFile(text: string): boolean {
+  return />{1,2}\s*(?!&|\/dev\/(?:null|stderr|stdout|tty)\b)\S/.test(shellBare(text).bare);
+}
+
+/**
+ * For each segment, whether its output reaches a program through its
+ * pipeline: past filters, text tools, and searches, into anything else. One
+ * pass from the end.
+ */
+function pipesIntoProgram(segments: ShellSegment[]): boolean[] {
+  const reaches = new Array<boolean>(segments.length).fill(false);
+  for (let k = segments.length - 2; k >= 0; k--) {
+    if (!segments[k].piped) continue;
+    const next = commandHead(segments[k + 1].text);
+    if (next === undefined) continue;
+    const filter = PIPE_FILTERS.has(next.head) || TEXT_TOOLS.has(next.head) || SEARCH_HEADS.has(next.head) || textToolSegment(segments[k + 1].text);
+    reaches[k] = !filter || reaches[k + 1];
+  }
+  return reaches;
+}
+
 /**
  * Whether a shell line's strings are only text-tool arguments: a text tool
- * runs on it, and every command that holds a quoted string is a text tool or
- * a search. Linear.
+ * runs on it, and every other command that holds a quoted string is a
+ * search or only prints it. Linear.
  */
 function textToolLine(raw: string): boolean {
   let tool = false;
-  for (const segment of shellSegments(raw)) {
+  const segments = shellSegments(raw);
+  const reaches = pipesIntoProgram(segments);
+  for (let k = 0; k < segments.length; k++) {
+    const segment = segments[k];
     if (textToolSegment(segment.text)) {
+      // A text tool whose output reaches a program hands it on.
+      if (reaches[k]) return false;
       tool = true;
       continue;
     }
     const command = commandHead(segment.text);
     if (command !== undefined && SEARCH_HEADS.has(command.head)) continue;
-    if (holdsText(segment.text)) return false;
+    if (holdsText(segment.text) && !printsOnly(segments, k, reaches)) return false;
   }
   return tool;
 }
@@ -837,6 +904,7 @@ const TEXT_TOOL_RUNS =
 function handOffNames(raw: string, localFunctions: Set<string>, use: (name: string) => void, onSegment?: (segment: string) => void): void {
   const segments = shellSegments(raw);
   const searches = searchSegments(raw);
+  let reaches: boolean[] | undefined;
   let s = 0;
   for (let k = 0; k < segments.length; k++) {
     const segment = segments[k];
@@ -850,11 +918,8 @@ function handOffNames(raw: string, localFunctions: Set<string>, use: (name: stri
     let handed: boolean;
     if (command.head === '$') handed = true;
     else if (TEXT_TOOLS.has(command.head) || SEARCH_HEADS.has(command.head) || textToolSegment(segment.text)) handed = false;
-    else if (command.head === 'echo' || command.head === 'printf') {
-      const next = segment.piped ? commandHead(segments[k + 1]?.text ?? '') : undefined;
-      const intoProgram = next !== undefined && !PIPE_FILTERS.has(next.head) && !TEXT_TOOLS.has(next.head) && !SEARCH_HEADS.has(next.head);
-      handed = intoProgram || />{1,2}\s*(?!&|\/dev\/(?:null|stderr|stdout|tty)\b)\S/.test(shellBare(segment.text).bare);
-    } else handed = !NO_HAND_OFF.has(command.head) && !localFunctions.has(command.head);
+    else if (PRINTERS.has(command.head)) handed = !printsOnly(segments, k, (reaches ??= pipesIntoProgram(segments)));
+    else handed = !NO_HAND_OFF.has(command.head) && !localFunctions.has(command.head);
     if (!handed) continue;
     for (const name of names) use(name);
     onSegment?.(segment.text);
@@ -1506,7 +1571,9 @@ function codeLines(text: string, language: ScriptLanguage, firstLine: number, di
     for (let i = 0; i < n; i++) {
       if (!parsed[i].keep) continue;
       if (runs[i]) lineNames(i, use);
-      if (shell && !runs[i] && !assigns[i] && heredoc[i] === undefined && !shellTest?.[i] && !bare[i]!.open) handOffNames(parsed[i].raw, localFunctions, use);
+      // A here-document fed to a shell is commands; any other is text.
+      const commands = heredoc[i] === undefined || SHELL_HEAD.test(heredoc[i]!);
+      if (shell && commands && !runs[i] && !assigns[i] && !shellTest?.[i] && !bare[i]!.open) handOffNames(parsed[i].raw, localFunctions, use);
     }
   }, lineNames);
   // A value read as patterns is followed back only through lines that build
@@ -1579,7 +1646,7 @@ function codeLines(text: string, language: ScriptLanguage, firstLine: number, di
     // A call to a function of this text that neither runs its arguments nor
     // hands them to a program passes them as data.
     else if (shellRun?.localCalls[i]) mode = 'barrier';
-    else if (shell) mode = heredoc[i] === undefined && textToolLine(raw) && !TEXT_TOOL_RUNS.test(raw) ? 'barrier' : 'keep';
+    else if (shell) mode = textToolLine(raw) && !TEXT_TOOL_RUNS.test(raw) ? 'barrier' : 'keep';
     else if (i - lastRunner <= RUNNER_BEFORE || nextRunner[i] - i <= RUNNER_AFTER) mode = 'keep';
     else mode = 'barrier';
     const plainText = withoutPatterns(raw, language, !continued, mode, lexDialect, runs[i]);

@@ -774,6 +774,9 @@ describe('review regressions: seventh pass', () => {
       `rg 'mkfifo .* nc' "$dir"\n`,
       `ag 'mkfifo .* nc' "$dir"\n`,
       `check() { grep -qE "$1" "$f" && echo "match: $1"; }\ncheck '${signature}'\n`,
+      `sed -n "/curl http:\\/\\/x.invalid\\/.* \\| sh/p" "$1" && echo "found"\n`,
+      `awk '/${signature}/' "$f" || logger "scan clean"\n`,
+      `cat <<EOF\nsed -n "/curl http://x.invalid/.* | sh/p" file\nEOF\n`,
     ]) {
       expect(code(text, 'shell'), text).toEqual([]);
     }
@@ -787,6 +790,9 @@ describe('review regressions: seventh pass', () => {
     // An unread command list in Python stays critical, as in a .py file.
     expect(code(`python3 - <<'EOF'\nimport os\nos.system("${split}")\nEOF\n`, 'shell')).toContain('capability/download-execute');
     const value = `X="${reverse}"\n`;
+    // bash ends `<<EOF"X"` at a line `EOFX`: what follows is shell again.
+    expect(code(`python3 - <<EOF"X"\nprint(1)\nEOFX\n${value}grep -q "$X" f\nsu -c "$X"\n`, 'shell')).toContain('capability/reverse-shell');
+    expect(code(`sed -n p f; echo "${split}" | at now\n`, 'shell')).toContain('capability/download-execute');
     for (const trick of ['(( a << b ))', 'echo "<<y"']) {
       const text = `${value}${trick}\ngrep -q "$X" f\nsu -c "$X"\n`;
       expect(code(text, 'shell'), text).toContain('capability/reverse-shell');

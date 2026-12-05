@@ -84,7 +84,7 @@ All notable changes to Casefile are recorded here.
     pattern calls (`re.search(...)`, `.includes(...)`) are removed;
   - in a program, in shell in the arguments of a text tool that runs nothing
     (`sed`, `awk`, `jq`, `yq`, `perl -n`/`-p`) on a line whose other strings
-    are only search arguments, and in a call to a function of the script that
+    are only search arguments or printed, with no pipe into a program, and in a call to a function of the script that
     neither runs nor hands on its arguments, a string that reads as a regex is
     cut at its regex syntax: the line keeps the piece before the first cut and
     each later piece is read as a line of its own, so `curl .* \| sh` falls
