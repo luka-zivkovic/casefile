@@ -28,6 +28,8 @@ function stripComment(raw: string): string {
     const ch = raw[i];
     if (quote !== null) {
       if (quote === '"' && ch === '\\') i++;
+      // In single quotes, `''` is an escaped quote, not the end of the scalar.
+      else if (quote === "'" && ch === "'" && raw[i + 1] === "'") i++;
       else if (ch === quote) {
         quote = null;
         last = ch;
@@ -426,13 +428,17 @@ export function frontmatterValue(text: string, key: string): { value: unknown; l
   if (top < 0) return undefined;
   let start = -1;
   let opaque = -1;
-  /** The quote of a top-level quoted value that continues onto later lines. */
+  /** The quote of a top-level quoted value that continues onto later lines, and its line. */
   let open: string | null = null;
+  let openAt = -1;
   for (let i = 1; i < end; i++) {
     if (open !== null) {
-      // Inside a quoted value: skip to the line that closes it.
+      // Inside a quoted value: skip to the line that closes it. A skipped
+      // line that reads as the key itself means this reader may have lost
+      // its place: report a gap rather than skip a declaration.
       const close = quoteEnd(open + lines[i], 0);
       if (close >= 0) open = null;
+      else if (lines[i].length - lines[i].trimStart().length === top && keyOf(stripComment(lines[i]).trim())?.[0] === key) return { unreadable: true, line: i + 1 };
       continue;
     }
     if (!content(i) || lines[i].length - lines[i].trimStart().length !== top) continue;
@@ -445,7 +451,10 @@ export function frontmatterValue(text: string, key: string): { value: unknown; l
       if (!(error instanceof Unsupported)) throw error;
     }
     const value = entry?.[1] ?? '';
-    if ((value.startsWith('"') || value.startsWith("'")) && quoteEnd(value, 0) < 0) open = value[0];
+    if ((value.startsWith('"') || value.startsWith("'")) && quoteEnd(value, 0) < 0) {
+      open = value[0];
+      openAt = i;
+    }
     const found = entry?.[0];
     // A construct this reader does not follow: a complex key, a flow
     // collection, an anchor, an alias, a tag, a directive, or a merge key.
@@ -459,6 +468,8 @@ export function frontmatterValue(text: string, key: string): { value: unknown; l
     if (start >= 0) return { unreadable: true, line: i + 1 };
     start = i;
   }
+  // A quoted value that never closes hides the rest of the frontmatter.
+  if (open !== null && start < 0) return { unreadable: true, line: openAt + 1 };
   if (start < 0) return opaque >= 0 ? { unreadable: true, line: opaque + 1 } : undefined;
   let stop = start + 1;
   while (stop < end && (!content(stop) || lines[stop].length - lines[stop].trimStart().length > top || /^-(?:\s|$)/.test(lines[stop].trimStart()))) stop++;

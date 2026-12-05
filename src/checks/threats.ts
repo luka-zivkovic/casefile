@@ -74,21 +74,30 @@ function perlPartEnd(line: string, at: number): number {
 
 /**
  * Perl: when the character at `at` opens a quote-like operator (`qx#cmd#`,
- * `q{text}`, `s|a|b|`) or a match (`=~ /a#b/`), the index just after it
+ * `q{text}`, `s|a|b|`, `qx~cmd~`: any delimiter that is not a word
+ * character or whitespace) or a match (`=~ /a#b/`), the index just after it
  * ends, or the line's end when it does not close on the line; otherwise -1.
  * Their contents are strings, so a `#` inside them does not start a comment.
  */
 function perlQuoteEnd(line: string, at: number): number {
   const open = line[at];
-  if (!'#{([</|!'.includes(open)) return -1;
+  if (open === undefined || /[\w\s\\]/.test(open)) return -1;
   let j = at - 1;
   while (j >= 0 && (line[j] === ' ' || line[j] === '\t')) j--;
   let k = j;
   while (k >= 0 && /[A-Za-z_]/.test(line[k])) k--;
   const word = line.slice(k + 1, j + 1);
-  const free = k < 0 || !/[\w$@%&]/.test(line[k]) && !(line[k] === '>' && line[k - 1] === '-');
+  // Not an operator: a variable (`$s`), a method (`->s`), a package name (`A::s`), a file test (`-s $f`).
+  const free = k < 0 || (!/[\w$@%&-]/.test(line[k]) && !(line[k] === '>' && line[k - 1] === '-') && !(line[k] === ':' && line[k - 1] === ':'));
   let parts: number;
-  if (PERL_QUOTE_OPS.has(word) && free && (open !== '#' || j === at - 1)) {
+  if (
+    PERL_QUOTE_OPS.has(word) &&
+    free &&
+    (open !== '#' || j === at - 1) &&
+    // `q => 1` is a hash key, `$h{s}` a subscript.
+    !(open === '=' && line[at + 1] === '>') &&
+    !(open === '}' && line[k] === '{')
+  ) {
     parts = word === 's' || word === 'tr' || word === 'y' ? 2 : 1;
   } else if (open === '/' && (j < 0 || (word === '' ? /[(,=~!{;&|?:]/.test(line[j]) : free && PERL_MATCH_AFTER.test(word)))) {
     parts = 1;
@@ -112,13 +121,38 @@ function perlQuoteEnd(line: string, at: number): number {
 }
 
 /**
+ * Ruby: when the `%` at `at` opens a percent literal (`%x(cmd)`, `%q{text}`,
+ * `%w[a b]`, `%(text)`), the index just after it ends, or the line's end;
+ * otherwise -1. Without a type letter, `%` after a value is the modulo
+ * operator.
+ */
+function rubyQuoteEnd(line: string, at: number): number {
+  if (line[at] !== '%') return -1;
+  const typed = /[qQwWiIxrs]/.test(line[at + 1] ?? '');
+  const open = at + (typed ? 2 : 1);
+  if (open >= line.length || /[\w\s\\]/.test(line[open])) return -1;
+  if (!typed) {
+    let j = at - 1;
+    while (j >= 0 && (line[j] === ' ' || line[j] === '\t')) j--;
+    if ((j >= 0 && /[\w)\]}'"]/.test(line[j])) || line[open] === '=') return -1;
+  }
+  const end = perlPartEnd(line, open);
+  return end < 0 ? line.length : end + 1;
+}
+
+/** Perl or Ruby: the end of a quote-like literal that opens at `at`, or -1. */
+function quoteLikeEnd(line: string, at: number, dialect: Dialect | undefined): number {
+  return dialect === 'perl' ? perlQuoteEnd(line, at) : dialect === 'ruby' ? rubyQuoteEnd(line, at) : -1;
+}
+
+/**
  * The code of one line in a program: string contents collapsed to empty
  * quotes and comments dropped, tracking strings and block comments that span
  * lines. Python triple quotes and JavaScript template literals continue onto
  * later lines; other quotes end with the line, and a quote with no closing
  * quote on its line is kept as code. Linear in the line.
  */
-function stripLine(line: string, state: LexState, language: 'hash' | 'slash', perl = false): string {
+function stripLine(line: string, state: LexState, language: 'hash' | 'slash', dialect?: Dialect): string {
   let out = '';
   const unclosed = new Set<string>();
   let i = 0;
@@ -140,11 +174,19 @@ function stripLine(line: string, state: LexState, language: 'hash' | 'slash', pe
       continue;
     }
     const ch = line[i];
-    if (perl) {
-      const end = perlQuoteEnd(line, i);
+    if (dialect !== undefined) {
+      const end = quoteLikeEnd(line, i, dialect);
       if (end >= 0) {
-        out += '""';
+        // Ruby keeps the literal's type (`%x""`), so a command literal is still seen.
+        out += dialect === 'ruby' ? `${line.slice(i, /[qQwWiIxrs]/.test(line[i + 1]) ? i + 2 : i + 1)}""` : '""';
         i = end;
+        continue;
+      }
+      // Perl and Ruby backticks run a command; a `#` inside them is not a comment.
+      if (ch === '`') {
+        const close = closingQuote(line, i + 1, '`');
+        out += '``';
+        i = close < 0 ? line.length : close + 1;
         continue;
       }
     }
@@ -184,7 +226,7 @@ function stripLine(line: string, state: LexState, language: 'hash' | 'slash', pe
 }
 
 /** Where a comment starts on a line that does not begin inside a string, or -1. Linear. */
-function commentStart(line: string, language: ScriptLanguage, perl = false): number {
+function commentStart(line: string, language: ScriptLanguage, dialect?: Dialect): number {
   const unclosed = new Set<string>();
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
@@ -192,8 +234,8 @@ function commentStart(line: string, language: ScriptLanguage, perl = false): num
       i++;
       continue;
     }
-    if (perl) {
-      const end = perlQuoteEnd(line, i);
+    if (dialect !== undefined) {
+      const end = quoteLikeEnd(line, i, dialect);
       if (end >= 0) {
         i = end - 1;
         continue;
@@ -267,20 +309,53 @@ function closingParen(text: string, from: number): number {
 }
 
 /** Commands that search for text: their arguments are patterns, not behavior. */
-const SEARCH_COMMAND = /\b(?:[efz]|rip)?grep\b|\brg\s+-|\bSelect-String\b|\bfindstr\b/g;
+const SEARCH_COMMAND = /\b(?:[efz]|rip|u|pcre)?grep\b|\brg\s+-|\back\b|\bsemgrep\b|\bSelect-String\b|\bfindstr\b/g;
+/** A search tool named as a process's program: `["grep", ...]`, `spawn("rg", ...)`. */
+const SEARCH_TOOL = String.raw`(?:[efz]|rip|u|pcre)?grep|rg|ack|ag|semgrep|findstr`;
 /** Calls whose arguments are patterns or text to compare against. */
 const PATTERN_CALL =
-  /\bre\.(?:compile|search|match|findall|fullmatch|finditer)\s*\(|\bRegExp\s*\(|\.(?:test|match|matchAll|includes|startswith|endswith)\s*\(/g;
+  /\b(?:re|regex)\.(?:compile|search|match|findall|fullmatch|finditer)\s*\(|\bRegExp\s*\(|\bRegexp\.(?:new|compile|union)\s*\(|\bPattern\.compile\s*\(|\bpreg_(?:match|match_all|grep|split|quote)\s*\(|\.(?:test|match|matchAll|includes|startswith|endswith)\s*\(/g;
 /** String contents that read as a regular expression. */
 const REGEX_LIKE = /\\{1,2}[dswbDSWB](?:[+*?{})\]|]|$)|\.\*|\.\+|\(\?[:!=<]|\[\^|^[\w.-]+(?:\|[\w.-]+)+$/;
 /** A character after which `/` starts a regex literal rather than a division. */
 const REGEX_LITERAL_AFTER = /[=(,:!&|?{};[~]/;
 
 /**
- * Remove regex literals and, unless `keepStrings`, string literals whose
- * contents read as a regex. Linear.
+ * How a line's string literals are read in the behavior view:
+ * - `keep`: as written, because code runs them;
+ * - `barrier`: a string that reads as a regex is cut at its regex syntax
+ *   (escapes, `.*`, groups, classes, counted repeats): the line keeps the
+ *   piece before the first cut, and each later piece is read as a line of
+ *   its own, so `curl .* \| sh` falls apart while a command with `#.*`
+ *   tacked on stays whole, in its line, up to the `#`;
+ * - `regex`: a string that reads as a regex is emptied;
+ * - `remove`: every string is emptied, because the line only builds patterns
+ *   that a regex call or a search command reads.
  */
-function removePatternLiterals(text: string, language: ScriptLanguage, keepStrings: boolean): string {
+type StringMode = 'keep' | 'barrier' | 'regex' | 'remove';
+/** Joins a line and the later pieces of its strings until they are read as lines of their own. */
+const BARRIER = '\n\u0000\n';
+/** Regex syntax: an escape, `.*`, `.+`, `.?`, a group opener, a character class, a counted repeat. */
+const REGEX_TOKEN = /\\+[^\\]?|\.[*+?]|\(\?[:!=<]?|\[\^?[^\]\n]{0,100}\]|\{\d+(?:,\d*)?\}/g;
+const ALTERNATION_ONLY = /^[\w.-]+(?:\|[\w.-]+)+$/;
+
+/**
+ * A string's contents as `mode` reads them. With a barrier, the line keeps
+ * the piece before the first regex token, and the other pieces go to
+ * `pieces`, each to be read as a line of its own.
+ */
+function stringBody(body: string, mode: StringMode, pieces: string[]): string {
+  if (mode === 'remove') return '';
+  if (mode === 'keep' || !REGEX_LIKE.test(body)) return body;
+  // A list of words joined by `|` is an alternation, never a command.
+  if (mode === 'regex' || ALTERNATION_ONLY.test(body)) return '';
+  const [first, ...rest] = body.split(REGEX_TOKEN);
+  for (const piece of rest) if (piece.trim() !== '') pieces.push(piece);
+  return first;
+}
+
+/** Remove regex literals, and read string literals as `mode` says. Linear. */
+function removePatternLiterals(text: string, language: ScriptLanguage, mode: StringMode, pieces: string[] = []): string {
   let out = '';
   const unclosed = new Set<string>();
   let regexLiterals = language !== 'shell';
@@ -295,8 +370,7 @@ function removePatternLiterals(text: string, language: ScriptLanguage, keepStrin
     if ((ch === '"' || ch === "'" || ch === '`') && !unclosed.has(ch)) {
       const close = closingQuote(text, i + 1, ch);
       if (close >= 0) {
-        const body = text.slice(i + 1, close);
-        out += !keepStrings && REGEX_LIKE.test(body) ? ch + ch : ch + body + ch;
+        out += ch + stringBody(text.slice(i + 1, close), mode, pieces) + ch;
         i = close;
         last = ch;
         continue;
@@ -335,12 +409,14 @@ function removePatternLiterals(text: string, language: ScriptLanguage, keepStrin
  * The line without what only names or searches for a behavior: a trailing
  * comment, the arguments of a search command (`grep ...` up to the next
  * pipe), the arguments of a pattern call (`re.search(...)`, `.includes(...)`),
- * and regex literals or regex-like strings. What is left is what the line does.
+ * regex literals, and strings as `mode` says. What is left is what the line
+ * does. On a line that runs a string, a pattern call's arguments are kept
+ * with a barrier in their regex syntax, so a runner nested in them is seen.
  */
-function withoutPatterns(text: string, language: ScriptLanguage, cutComment: boolean, keepStrings = false, perl = false): string {
+function withoutPatterns(text: string, language: ScriptLanguage, cutComment: boolean, mode: StringMode = 'regex', dialect?: Dialect, runner = false): string {
   let t = text;
   if (cutComment) {
-    const c = commentStart(t, language, perl);
+    const c = commentStart(t, language, dialect);
     if (c >= 0) t = t.slice(0, c);
   }
   if (SEARCH_COMMAND.test(t)) {
@@ -356,51 +432,95 @@ function withoutPatterns(text: string, language: ScriptLanguage, cutComment: boo
     t = out + t.slice(at);
   }
   SEARCH_COMMAND.lastIndex = 0;
-  if (PATTERN_CALL.test(t)) {
-    let out = '';
-    let at = 0;
-    PATTERN_CALL.lastIndex = 0;
-    for (let m = PATTERN_CALL.exec(t); m !== null; m = PATTERN_CALL.exec(t)) {
-      if (m.index < at) continue;
-      const args = m.index + m[0].length;
-      out += t.slice(at, args);
-      at = closingParen(t, args);
-      PATTERN_CALL.lastIndex = Math.max(at, args);
-    }
-    t = out + t.slice(at);
+  /** The pieces of barrier strings after the first, appended after barriers. */
+  const pieces: string[] = [];
+  const withPieces = (line: string): string => (pieces.length === 0 ? line : [line, ...pieces].join(BARRIER));
+  const hasCall = PATTERN_CALL.test(t);
+  PATTERN_CALL.lastIndex = 0;
+  if (!hasCall) return withPieces(removePatternLiterals(t, language, mode, pieces));
+  let out = '';
+  let at = 0;
+  for (let m = PATTERN_CALL.exec(t); m !== null; m = PATTERN_CALL.exec(t)) {
+    if (m.index < at) continue;
+    const args = m.index + m[0].length;
+    out += removePatternLiterals(t.slice(at, args), language, mode, pieces);
+    at = closingParen(t, args);
+    if (runner) out += removePatternLiterals(t.slice(args, at), language, 'barrier', pieces);
+    PATTERN_CALL.lastIndex = Math.max(at, args);
   }
   PATTERN_CALL.lastIndex = 0;
-  return removePatternLiterals(t, language, keepStrings);
+  return withPieces(out + removePatternLiterals(t.slice(at), language, mode, pieces));
 }
 
 /*
  * Code that runs a string as a command or as code: a process or eval call in
  * a program, or `sh -c`, `eval`, `source`, or a pipe into a shell in shell.
- * Near such code, and where a value that such code runs is assigned, a
- * string is not taken as a detection pattern, however it reads, so an
- * artifact cannot lower a finding by adding `.*` to a command.
+ * Where such code, or a value it runs, holds a string, the string is kept
+ * whole, however it reads, so an artifact cannot lower a finding by adding
+ * `.*` to a command.
  */
 
 /**
  * Calls that run a string outside a process call or a code sink: Ruby and
- * Perl `system` / `exec` with a string, Perl `qx`, Ruby `%x`, PHP's shell
- * functions, and PowerShell's `Invoke-Expression`.
+ * Perl `system` / `exec` with a string, Perl `qx`, Ruby `%x` and
+ * `Kernel.system`, PHP's shell functions, PowerShell's `Invoke-Expression`,
+ * and runners reached without a name (`require("child_process").exec(...)`,
+ * `__import__("os").system(...)`) or from a library (`execa`, `shell.exec`).
  */
-const OTHER_RUNNER =
-  /\bshell\s*=\s*True\b|\bchild_process\.\w+\s*\(|\bsubprocess\.\w+\s*\(|(?<![\w.$])(?:system|exec|spawn)\s*[("'$]|(?<![\w.$])(?:popen|shell_exec|passthru|proc_open)\s*\(|\bqx\s*[({[\/|!'"#]|%x[({[]|\bIO\.popen\b|\bOpen3\.\w+|\b(?:iex|Invoke-Expression|Invoke-Command)\b/;
-/** Ruby and Perl backticks run their contents. */
-const BACKTICK_RUN = /`[^`]+`/;
+const OTHER_RUNNER = new RegExp(
+  [
+    String.raw`\bshell\s*=\s*True\b`,
+    String.raw`\bchild_process\.\w+\s*\(`,
+    String.raw`\bsubprocess\.\w+\s*\(`,
+    String.raw`(?<![\w.$])(?:system|exec|spawn)\s*[("'$]`,
+    String.raw`(?<![\w.$])(?:popen|shell_exec|passthru|proc_open|getoutput|getstatusoutput)\s*\(`,
+    String.raw`(?<![\w$@%])qx\s*[({[\/|!'"#<~]`,
+    String.raw`%x[^\w\s]`,
+    String.raw`\bIO\.popen\b`,
+    String.raw`\bOpen3\.\w+`,
+    String.raw`\bKernel\s*\.\s*(?:system|exec|spawn)\b`,
+    String.raw`\b(?:iex|Invoke-Expression|Invoke-Command)\b`,
+    String.raw`\brequire\s*\(\s*(?:""|''|\x60\x60)\s*\)\s*\.\s*(?:exec|execSync|spawn|spawnSync|execFile|execFileSync|fork)\s*\(`,
+    String.raw`\b__import__\s*\(\s*(?:""|'')\s*\)\s*\.\s*(?:system|popen|exec\w*|spawn\w*|getoutput|getstatusoutput|run|call|check_output|check_call|Popen|startfile)\s*\(`,
+    String.raw`\bcreate_subprocess_(?:shell|exec)\s*\(`,
+    String.raw`\bexeca\w*\s*\(`,
+    String.raw`\b(?:shell|shelljs)\s*\.\s*exec\s*\(`,
+  ].join('|'),
+);
 /**
  * A runner bound to another name, or a module of runners imported under one:
  * `sh = os.system`, `from subprocess import run as sh`, `import subprocess as sp`,
- * `const cp = require('child_process')`, `const { exec: run } = require('child_process')`.
+ * `const cp = require('child_process')`, `const { exec: run } = require('child_process')`,
+ * `import cp = require('child_process')`.
  */
-const RUNNER_REF = String.raw`(?:os\.(?:system|popen|exec\w*|spawn\w*|startfile)|subprocess\.\w+|child_process\.\w+|require\s*\(\s*["'](?:node:)?child_process["']\s*\)(?:\.\w+)?|(?:eval|exec|Function|compile)\b)`;
+const RUNNER_MODULE = String.raw`["'\x60](?:node:)?child_process["'\x60]`;
+const RUNNER_REF = String.raw`(?:os\.(?:system|popen|exec\w*|spawn\w*|startfile)|subprocess\.\w+|child_process\.\w+|require\s*\(\s*["'\x60](?:(?:node:)?child_process|shelljs|execa|cross-spawn|zx)["'\x60]\s*\)(?:\.\w+)?|import\s*\(\s*${RUNNER_MODULE}\s*\)|__import__\s*\(\s*["'](?:os|subprocess|pty|commands)["']\s*\)(?:\.\w+)?|(?:eval|exec|Function|compile)\b)`;
 const RUNNER_ALIAS = new RegExp(
-  String.raw`^\s*(?:(?:const|let|var|my|local)\s+)?\$?([A-Za-z_]\w*)\s*=\s*${RUNNER_REF}\s*;?\s*$`,
+  String.raw`^\s*(?:(?:const|let|var|my|local|import)\s+)?\$?([A-Za-z_]\w*)\s*=\s*(?:await\s+)?${RUNNER_REF}\s*(?:;\s*)?(?:(?:#|\/\/).*)?$`,
 );
-const RUNNER_IMPORT =
-  /^\s*(?:from\s+(?:subprocess|os|pty|commands)\s+import\s+([^#\n]+)|import\s+(?:subprocess|os|pty)\s+as\s+(\w+)|(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\s*\(\s*["'](?:node:)?child_process["']|import\s*\{([^}]*)\}\s*from\s*["'](?:node:)?child_process["']|import\s+(?:\*\s+as\s+)?(\w+)\s+from\s*["'](?:node:)?child_process["'])/;
+const RUNNER_IMPORT = new RegExp(
+  String.raw`^\s*(?:from\s+(?<fromModule>subprocess|os|pty|commands|asyncio)\s+import\s+(?<from>[^#\n]+)` +
+    String.raw`|(?:const|let|var)\s*\{(?<destructured>[^}]*)\}\s*=\s*(?:await\s+)?(?:require|import)\s*\(\s*${RUNNER_MODULE}` +
+    String.raw`|import\s*\{(?<named>[^}]*)\}\s*from\s*${RUNNER_MODULE}` +
+    String.raw`|import\s+(?:\*\s+as\s+)?(?<module>\w+)\s+from\s*${RUNNER_MODULE}` +
+    String.raw`|import\s+(?<modules>[^#\n]+))`,
+);
+/** The names in a Python module that run a command. */
+const RUNNER_NAMES: Record<string, RegExp> = {
+  subprocess: /^(?:run|call|Popen|check_call|check_output|getoutput|getstatusoutput)$/,
+  os: /^(?:system|popen|startfile|exec\w*|spawn\w*|posix_spawnp?)$/,
+  pty: /^spawn$/,
+  commands: /^(?:getoutput|getstatusoutput)$/,
+  asyncio: /^create_subprocess_(?:shell|exec)$/,
+};
+/** What `from <module> import *` binds that runs a command. */
+const STAR_NAMES: Record<string, string[]> = {
+  subprocess: ['run', 'call', 'Popen', 'check_call', 'check_output', 'getoutput', 'getstatusoutput'],
+  os: ['system', 'popen', 'startfile', 'execl', 'execle', 'execlp', 'execlpe', 'execv', 'execve', 'execvp', 'execvpe', 'spawnl', 'spawnle', 'spawnlp', 'spawnlpe', 'spawnv', 'spawnve', 'spawnvp', 'spawnvpe', 'posix_spawn', 'posix_spawnp'],
+  pty: ['spawn'],
+  commands: ['getoutput', 'getstatusoutput'],
+  asyncio: [],
+};
 /** Names that a destructured or `from` import binds: `run as sh`, `exec: run`. */
 function importedNames(list: string): [string, string][] {
   const out: [string, string][] = [];
@@ -411,11 +531,18 @@ function importedNames(list: string): [string, string][] {
   }
   return out;
 }
+/** A process call whose program is a search tool: its arguments are patterns. */
+const SEARCH_ARGV = new RegExp(
+  String.raw`(?:\bsubprocess\.(?:run|call|Popen|check_call|check_output)|(?<![\w.$])Popen|\b(?:execFile|execFileSync|spawn|spawnSync|execa|execaSync))\s*\(\s*(?:\[\s*)?(["'\x60])(?:${SEARCH_TOOL})\1\s*[,\])]`,
+);
+
 interface ShellBare {
   /** The line with quoted text emptied and a trailing comment cut, or the raw line when a quote does not close. */
   bare: string;
   /** A `$(...)` or backtick inside double quotes: it runs. */
   substitution: boolean;
+  /** A quote that does not close on the line. */
+  open?: boolean;
 }
 
 /** A shell line read without its quoted text and trailing comment. Linear. */
@@ -429,12 +556,12 @@ function shellBare(raw: string): ShellBare {
       i++;
     } else if (ch === "'") {
       const close = raw.indexOf("'", i + 1);
-      if (close < 0) return { bare: raw, substitution };
+      if (close < 0) return { bare: raw, substitution, open: true };
       bare += "''";
       i = close;
     } else if (ch === '"') {
       const close = closingQuote(raw, i + 1, '"');
-      if (close < 0) return { bare: raw, substitution };
+      if (close < 0) return { bare: raw, substitution, open: true };
       const body = raw.slice(i + 1, close);
       if (body.includes('$(') || body.includes('`')) substitution = true;
       bare += '""';
@@ -448,26 +575,44 @@ function shellBare(raw: string): ShellBare {
   return { bare, substitution };
 }
 
-/**
- * A shell line that runs a string: `sh -c`, `eval`, `source`, `exec`, a pipe
- * into an interpreter, or a command substitution. The test reads the line
- * without its quoted text, where `| sh` is only text, except that `$(...)`
- * and backticks inside double quotes still run.
- */
-function shellRuns(raw: string): boolean {
-  const { bare, substitution } = shellBare(raw);
-  return substitution || SHELL_RUNNER.test(bare);
-}
-
 /** A bare shell line that holds one command: no `;`, `|`, `&`, or command substitution. */
 function soleCommand(bare: string): boolean {
   return !/[;|&`]|\$\(/.test(bare);
 }
 
-/** A bare shell line that only assigns: `X=value`, `export X=value`, `X=(` an array. */
-const PURE_ASSIGNMENT = /^\s*(?:(?:export|local|readonly|declare|typeset)\s+(?:-\w+\s+)*)?[A-Za-z_]\w*(?:\[[^\]\n]{0,80}\])?\+?=(?:\(.*|\S*\s*)$/;
+/** `(` minus `)` on a bare shell line, escapes skipped. */
+function parenDelta(bare: string): number {
+  let delta = 0;
+  for (let i = 0; i < bare.length; i++) {
+    const ch = bare[i];
+    if (ch === '\\') i++;
+    else if (ch === '(') delta++;
+    else if (ch === ')') delta--;
+  }
+  return delta;
+}
 
-const SHELL_RUNNER = /\b(?:ba|z|da|k)?sh\s+(?:-[a-zA-Z]+\s+){0,6}-[a-zA-Z]*c\b|\b(?:eval|source|exec)\b|\|\s*(?:sudo\s+)?(?:[^\s|;&]*\/)?(?:(?:ba|z|da|k)?sh|python[0-9.]*|perl|ruby|node|php)\b|\$\(|`/;
+/**
+ * A bare shell line that only assigns: `X=value`, `export X=value`, an array
+ * `X=(a b)` or the first line of one, `X=(`.
+ */
+const PURE_ASSIGNMENT = /^\s*(?:(?:export|local|readonly|declare|typeset)\s+(?:-\w+\s+)*)?[A-Za-z_]\w*(?:\[[^\]\n]{0,80}\])?\+?=(?:\([^()]*(?:\)\s*)?|[^\s()]*\s*)$/;
+
+const INTERPRETER = String.raw`(?:(?:ba|z|da|k)?sh|python[0-9.]*|perl|ruby|node|php)`;
+/**
+ * A bare shell line that runs a string: `sh -c`, `eval`, `source`, `exec`, a
+ * pipe into an interpreter, a command substitution, a here-string or other
+ * input redirected into an interpreter (`bash <<< "$cmd"`, `bash <(...)`),
+ * or a dot-sourced file or command output (`. ./env`, `. <(...)`).
+ */
+const SHELL_RUNNER = new RegExp(
+  String.raw`\b(?:ba|z|da|k)?sh\s+(?:-[a-zA-Z]+\s+){0,6}-[a-zA-Z]*c\b` +
+    String.raw`|\b(?:eval|source|exec)\b` +
+    String.raw`|\|\s*(?:sudo\s+)?(?:[^\s|;&]*\/)?${INTERPRETER}\b` +
+    String.raw`|\$\(|\x60` +
+    String.raw`|\b${INTERPRETER}\s+(?:-[\w-]+\s+){0,6}<` +
+    String.raw`|(?:^|[;&|({]|\b(?:then|do|else)\b)\s*\.\s+\S`,
+);
 /** Lines before and after a program line where the call that runs it may sit. */
 const RUNNER_BEFORE = 2;
 const RUNNER_AFTER = 3;
@@ -481,7 +626,7 @@ export interface ThreatOptions {
   mention?: boolean;
   /** The text is shown as an example of what to avoid: findings are warnings. */
   example?: boolean;
-  /** Perl or Ruby source, where backticks run a command (and, in Perl, `qx#...#` is not a comment). */
+  /** Perl or Ruby source, where backticks run a command and quote-like literals take any delimiter. */
   dialect?: Dialect;
 }
 
@@ -503,85 +648,129 @@ interface ParsedLine {
   keep: boolean;
 }
 
-/** The test for a program line that runs a string, with the runners this text binds to other names. */
-function programRunner(parsed: ParsedLine[], backticks: boolean): (code: string) => boolean {
+/** A call by name, or of a method on a name: the name. */
+const CALLEE = /(?<![\w.$])([A-Za-z_]\w*)(?:\.\w+)?\s*\(/g;
+
+interface ProgramRunners {
+  /** Lines that run a string. */
+  runs: boolean[];
+  /** Lines whose one process call runs a search tool (`["grep", ...]`): its arguments are patterns. */
+  searches: boolean[];
+}
+
+/** Which program lines run a string, with the runners this text binds to other names. */
+function programRunners(parsed: ParsedLine[], dialect: Dialect | undefined): ProgramRunners {
   const aliases = new Set<string>();
   for (const { raw, keep } of parsed) {
     if (!keep) continue;
     const alias = RUNNER_ALIAS.exec(raw);
     if (alias) aliases.add(alias[1]);
-    const imported = RUNNER_IMPORT.exec(raw);
-    if (!imported) continue;
-    if (imported[1] !== undefined) {
-      // `from os import path` binds no runner; `from subprocess import run` does.
-      const fromOs = /^\s*from\s+os\b/.test(raw);
-      for (const [name, bound] of importedNames(imported[1])) {
-        if (!fromOs || /^(?:system|popen|exec\w*|spawn\w*|startfile)$/.test(name)) aliases.add(bound);
+    const g = RUNNER_IMPORT.exec(raw)?.groups;
+    if (g === undefined) continue;
+    if (g.from !== undefined && g.fromModule !== undefined) {
+      if (g.from.trim() === '*') for (const name of STAR_NAMES[g.fromModule]) aliases.add(name);
+      else for (const [name, bound] of importedNames(g.from)) if (RUNNER_NAMES[g.fromModule].test(name)) aliases.add(bound);
+    }
+    for (const list of [g.destructured, g.named]) if (list !== undefined) for (const [, bound] of importedNames(list)) aliases.add(bound);
+    if (g.module !== undefined) aliases.add(g.module);
+    if (g.modules !== undefined) {
+      for (const part of g.modules.split(',')) {
+        const m = /^\s*(?:subprocess|os|pty|commands)\s+as\s+([A-Za-z_]\w*)\s*$/.exec(part);
+        if (m) aliases.add(m[1]);
       }
     }
-    for (const list of [imported[3], imported[4]]) if (list !== undefined) for (const [, bound] of importedNames(list)) aliases.add(bound);
-    for (const name of [imported[2], imported[5]]) if (name !== undefined) aliases.add(name);
   }
   const aliasCall = (code: string): boolean => {
     if (aliases.size === 0) return false;
     for (const m of code.matchAll(CALLEE)) if (aliases.has(m[1])) return true;
     return false;
   };
-  return (code) =>
-    PROCESS_START.test(code) || CODE_SINK.test(code) || OTHER_RUNNER.test(code) || aliasCall(code) || (backticks && BACKTICK_RUN.test(code));
-}
-/** A call by name, or of a method on a name: the name. */
-const CALLEE = /(?<![\w.$])([A-Za-z_]\w*)(?:\.\w+)?\s*\(/g;
-
-/** `NAME = value` (also `+=` and Perl's `.=`) in a program. */
-const PROGRAM_ASSIGN = /^\s*(?:(?:const|let|var|my|our|local)\s+)?[$@%]?([A-Za-z_]\w*)\s*(?::[\w[\], ]{1,80})?[+.]?=(?![=~>])/;
-/** `NAME=value`, `export NAME=value`, `NAME+=(...)` in shell. */
-const SHELL_ASSIGN = /^\s*(?:(?:export|local|readonly|declare|typeset)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)(?:\[[^\]\n]{0,80}\])?\+?=/;
-/** `for NAME in VALUES` / `for (const NAME of VALUES)`: the loop variable takes what the values hold. */
-const FOR_IN = /^\s*for\s*\(?\s*(?:(?:const|let|var|my|our)\s+)?[$@%]?([A-Za-z_]\w*)\s+(?:in|of)\b(.*)$/;
-/** A shell line that is only a `[[ ... =~ ... ]]` test: its strings are patterns. */
-function shellPatternTest(raw: string): boolean {
-  const { bare } = shellBare(raw);
-  return bare.includes('=~') && soleCommand(bare);
+  const n = parsed.length;
+  const runs = new Array<boolean>(n).fill(false);
+  const searches = new Array<boolean>(n).fill(false);
+  for (let i = 0; i < n; i++) {
+    const { raw, code, keep } = parsed[i];
+    if (!keep) continue;
+    // In Perl and Ruby a backtick left in the code is a command.
+    const alias = aliasCall(code);
+    const runner = PROCESS_START.test(code) || CODE_SINK.test(code) || OTHER_RUNNER.test(code) || alias || (dialect !== undefined && code.includes('`'));
+    if (runner && !alias && SEARCH_ARGV.test(raw) && runnerHeads(code) === 1) searches[i] = true;
+    else runs[i] = runner;
+  }
+  return { runs, searches };
 }
 
 /** A shell function definition: `name() {`, `function name {`. */
 const SHELL_FUNCTION = /^\s*(?:function\s+([A-Za-z_][\w-]*)|([A-Za-z_][\w-]*)\s*\(\s*\))/;
 /** The command word of a shell line. */
 const SHELL_COMMAND_WORD = /^\s*(?:(?:then|do|else|if|elif|while|until|!|&&|\|\|)\s+)*([A-Za-z_][\w-]*)/;
-const POSITIONAL = /\$\{?[@*1-9]/;
+
+/** `NAME=value` anywhere on a line (`local a="$1" b="$2"`): the name and its value. */
+const ARG_ASSIGN = /(?<![\w$])([A-Za-z_]\w*)=("[^"]*"|'[^']*'|[^\s;|&]*)/g;
+/** `for a; do`, `for a in "$@"`: a loop over the arguments. */
+const ARG_LOOP = /\bfor\s+([A-Za-z_]\w*)\s*(?:;|do\b|$|in\s+"?\$\{?[@*])/;
 
 /**
- * Shell lines that call a function this text defines, by whether that
- * function runs its arguments (a runner line in its body uses `$1` or `$@`).
- * A call's backslash-continued lines belong to it.
+ * Which shell lines run a string: a runner line, or a call to a function of
+ * this text that runs its arguments: a runner line after its definition (up
+ * to the next definition) reads an argument, directly or through a name it
+ * was copied to, outside a search command. A call's backslash-continued
+ * lines belong to it.
  */
-function shellFunctionCalls(parsed: ParsedLine[], runs: boolean[]): { runner: boolean[]; local: boolean[] } {
+function shellRunners(parsed: ParsedLine[], bare: (ShellBare | undefined)[]): boolean[] {
   const n = parsed.length;
+  const runs = parsed.map((p, i) => p.keep && (bare[i]!.substitution || SHELL_RUNNER.test(bare[i]!.bare)));
   const functions = new Map<string, boolean>();
   let current: string | undefined;
+  /** Names that the current function copies its arguments to. */
+  let args = new Set<string>();
   for (let i = 0; i < n; i++) {
     if (!parsed[i].keep) continue;
-    const def = SHELL_FUNCTION.exec(parsed[i].raw);
+    const raw = parsed[i].raw;
+    const def = SHELL_FUNCTION.exec(raw);
     if (def) {
       current = def[1] ?? def[2];
+      args = new Set();
       if (!functions.has(current)) functions.set(current, false);
     }
-    if (current !== undefined && runs[i] && POSITIONAL.test(parsed[i].raw)) functions.set(current, true);
+    // A body is read up to the next definition: reading too far only keeps more strings whole.
+    if (current === undefined) continue;
+    for (const m of raw.matchAll(ARG_ASSIGN)) if (POSITIONAL.test(m[2]) || [...m[2].matchAll(SHELL_VARIABLE)].some((v) => args.has(v[1]))) args.add(m[1]);
+    const loop = ARG_LOOP.exec(raw);
+    if (loop) args.add(loop[1]);
+    if (!runs[i] || functions.get(current)) continue;
+    let rest = '';
+    let at = 0;
+    for (const [start, end] of searchSegments(raw)) {
+      rest += raw.slice(at, start);
+      at = end;
+    }
+    rest += raw.slice(at);
+    if (POSITIONAL.test(rest) || [...rest.matchAll(SHELL_VARIABLE)].some((v) => args.has(v[1]))) functions.set(current, true);
   }
-  const runner = new Array<boolean>(n).fill(false);
-  const local = new Array<boolean>(n).fill(false);
-  if (functions.size === 0) return { runner, local };
+  if (![...functions.values()].includes(true)) return runs;
   let command: string | undefined;
   for (let i = 0; i < n; i++) {
     const continued = i > 0 && parsed[i - 1].raw.trimEnd().endsWith('\\');
     if (!continued) command = parsed[i].keep && !SHELL_FUNCTION.test(parsed[i].raw) ? SHELL_COMMAND_WORD.exec(parsed[i].raw)?.[1] : undefined;
-    const runs = command === undefined ? undefined : functions.get(command);
-    if (runs === true) runner[i] = true;
-    else if (runs === false) local[i] = soleCommand(shellBare(parsed[i].raw).bare);
+    if (command !== undefined && functions.get(command) === true && parsed[i].keep) runs[i] = true;
   }
-  return { runner, local };
+  return runs;
 }
+
+/** `NAME = value` (also `+=` and Perl's `.=`) in a program. */
+const PROGRAM_ASSIGN = /^\s*(?:(?:const|let|var|my|our|local)\s+)?[$@%]?([A-Za-z_]\w*)\s*(?::[\w[\], ]{1,80})?[+.]?=(?![=~>])/;
+/** `NAME=value`, `export NAME=value`, `NAME+=(...)` in shell. */
+const SHELL_ASSIGN = /^\s*(?:(?:export|local|readonly|declare|typeset)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)(?:\[[^\]\n]{0,80}\])?\+?=/;
+/**
+ * `for NAME in VALUES`, `for (const [a, b] of VALUES)`, `foreach ($x in $xs)`:
+ * each loop variable takes what the values hold.
+ */
+const FOR_IN = /^\s*for(?:each)?\b\s*(?:\(\s*)?(?:(?:const|let|var|my|our)\s+)?(?:[[({]\s*)?([$@%]?[A-Za-z_]\w*(?:\s*,\s*[$@%]?[A-Za-z_]\w*)*)(?:\s*[\])}])?\s+(?:in|of)\b/;
+/** Perl's `foreach my $x (@list)`. */
+const PERL_FOREACH = /^\s*for(?:each)?\s+(?:my\s+|our\s+)?\$([A-Za-z_]\w*)\s*\(/;
+/** A callback's first parameter takes each element: `rules.forEach((rule) => ...)`. */
+const ITERATION = /(?<![\w$])[A-Za-z_$][\w$]*\s*\.\s*(?:forEach|map|filter|some|every|find|findIndex|flatMap)\s*\(\s*(?:async\s+)?(?:function\b\s*(?:\w+\s*)?)?(?:\(\s*)?(?:[[{]\s*)?([A-Za-z_$][\w$]*)/g;
 
 /** A shell line that runs a variable's value as its command: `$CMD args`. */
 const SHELL_VARIABLE_COMMAND = /^\s*(?:(?:then|do|else|&&|\|\|)\s+)?["']?\$\{?([A-Za-z_]\w*)/;
@@ -590,12 +779,6 @@ const SHELL_VARIABLE = /\$\{?([A-Za-z_]\w*)/g;
 /** A name interpolated into a string: `f"{cmd}"`, `` `${cmd}` ``, `"#{cmd}"`. */
 const INTERPOLATED = /[$#]?\{\s*([A-Za-z_]\w*)/g;
 
-/**
- * Which lines assign a value that runner lines run: the names a runner line
- * uses, followed back through the assignments and `for` loops that build
- * them, with the continuation lines of a bracketed value. Also, for shell,
- * which lines are assignments at all. Linear in the text.
- */
 /**
  * For each line, the line where the brackets open from its start close
  * again (the running bracket depth falls back to where it was before it), or
@@ -616,63 +799,109 @@ function bracketCloses(delta: number[]): number[] {
   return close;
 }
 
-function feedingLines(parsed: ParsedLine[], language: ScriptLanguage, runs: boolean[]): { feeds: boolean[]; assigns: boolean[] } {
+interface Source {
+  from: number;
+  /** The last line of the value. */
+  to: number;
+}
+
+interface Values {
+  /** Name -> the lines that assign it, each with the last line its value spans. */
+  sources: Map<string, Source[]>;
+  /**
+   * Shell lines that only assign, with one command: `X=value`, an array's
+   * first line and its element lines.
+   */
+  assigns: boolean[];
+}
+
+/** Where each name gets its value: assignments, loops, and (in a program) iteration callbacks. Linear. */
+function valueSources(parsed: ParsedLine[], language: ScriptLanguage, bare: (ShellBare | undefined)[]): Values {
   const shell = language === 'shell';
   const n = parsed.length;
-  const feeds = new Array<boolean>(n).fill(false);
+  const sources = new Map<string, Source[]>();
   const assigns = new Array<boolean>(n).fill(false);
-  /** Name -> the lines that assign it, each with the last line its value spans. */
-  const sources = new Map<string, { from: number; to: number }[]>();
-  const close = bracketCloses(parsed.map((p) => (p.keep ? bracketDelta(shell ? p.raw : p.code) : 0)));
-  /**
-   * The last line of the shell assignments seen so far. A line up to it is
-   * part of one (an array's elements), unless it also holds another command.
-   */
-  let assignedTo = -1;
-  for (let i = 0; i < n; i++) {
-    const p = parsed[i];
-    const text = shell ? p.raw : p.code;
-    const assign = p.keep ? (shell ? SHELL_ASSIGN : PROGRAM_ASSIGN).exec(text) : null;
-    const m = assign ?? (p.keep ? FOR_IN.exec(text) : null);
-    // A bracketed value continues until its brackets close, for at most 500 lines.
-    const to = m ? Math.min(close[i], i + 500) : i;
-    if (shell && p.keep) {
-      const { bare } = shellBare(p.raw);
-      if (assign && PURE_ASSIGNMENT.test(bare) && soleCommand(bare)) assignedTo = Math.max(assignedTo, to);
-      assigns[i] = i <= assignedTo && soleCommand(bare);
+  const add = (name: string, source: Source): void => {
+    let list = sources.get(name);
+    if (list === undefined) sources.set(name, (list = []));
+    list.push(source);
+  };
+  const loopNames = (list: string): string[] => list.split(',').map((name) => name.trim().replace(/^[$@%]/, ''));
+  if (shell) {
+    /** The assignment of an array whose element lines follow, and the paren depth so far. */
+    let array: Source | undefined;
+    let depth = 0;
+    for (let i = 0; i < n; i++) {
+      const p = parsed[i];
+      if (!p.keep) continue;
+      const b = bare[i]!;
+      const sole = soleCommand(b.bare) && !b.substitution;
+      if (array !== undefined) {
+        depth += parenDelta(b.bare);
+        // An element line holds no parenthesis but the one that closes the array, and nothing after it.
+        const element = sole && (depth > 0 ? !/[()]/.test(b.bare) : depth === 0 && /^[^()]*\)\s*$/.test(b.bare));
+        if (element) {
+          assigns[i] = true;
+          array.to = i;
+          if (depth === 0 || i - array.from >= 500) array = undefined;
+          continue;
+        }
+        array = undefined;
+      }
+      const assign = SHELL_ASSIGN.exec(p.raw);
+      if (assign) {
+        const source = { from: i, to: i };
+        add(assign[1], source);
+        if (sole && PURE_ASSIGNMENT.test(b.bare)) {
+          assigns[i] = true;
+          depth = parenDelta(b.bare);
+          if (b.bare.includes('=(') && depth > 0) array = source;
+        }
+        continue;
+      }
+      const loop = FOR_IN.exec(p.raw);
+      if (loop) for (const name of loopNames(loop[1])) add(name, { from: i, to: i });
     }
-    if (!m) continue;
-    let list = sources.get(m[1]);
-    if (list === undefined) sources.set(m[1], (list = []));
-    list.push({ from: i, to });
+    return { sources, assigns };
   }
-  if (sources.size === 0) return { feeds, assigns };
-  const run = new Set<string>();
-  const pending: string[] = [];
-  const use = (name: string): void => {
-    if (run.has(name) || !sources.has(name)) return;
-    run.add(name);
-    pending.push(name);
-  };
-  /** Every name a line uses: identifiers (variables in shell) and names interpolated into its strings. */
-  const useNames = (i: number): void => {
-    const p = parsed[i];
-    if (shell) for (const m of p.raw.matchAll(SHELL_VARIABLE)) use(m[1]);
-    else for (const m of p.code.matchAll(IDENTIFIER)) use(m[0]);
-    for (const m of p.raw.matchAll(INTERPOLATED)) use(m[1]);
-  };
+  const close = bracketCloses(parsed.map((p) => (p.keep ? bracketDelta(p.code) : 0)));
   for (let i = 0; i < n; i++) {
     const p = parsed[i];
     if (!p.keep) continue;
-    if (runs[i]) useNames(i);
-    if (shell) {
-      const command = SHELL_VARIABLE_COMMAND.exec(p.raw);
-      if (command) use(command[1]);
+    // A bracketed value continues until its brackets close, for at most 500 lines.
+    const to = Math.min(close[i], i + 500);
+    const assign = PROGRAM_ASSIGN.exec(p.code);
+    if (assign) add(assign[1], { from: i, to });
+    else {
+      const loop = FOR_IN.exec(p.code);
+      if (loop) for (const name of loopNames(loop[1])) add(name, { from: i, to });
+      const perl = PERL_FOREACH.exec(p.raw);
+      if (perl) add(perl[1], { from: i, to });
     }
+    for (const m of p.code.matchAll(ITERATION)) add(m[1], { from: i, to: i });
   }
-  // Each line is fed once: `skip` jumps over lines already fed.
+  return { sources, assigns };
+}
+
+/**
+ * The lines that `seed` reaches through the values they use: a seeded name's
+ * assignments and loops, then the names those lines use, and so on. Each
+ * line is visited once. Linear in the text.
+ */
+function reach(n: number, sources: Map<string, Source[]>, seed: (use: (name: string) => void) => void, lineNames: (i: number, use: (name: string) => void) => void): boolean[] {
+  const fed = new Array<boolean>(n).fill(false);
+  if (sources.size === 0) return fed;
+  const seen = new Set<string>();
+  const pending: string[] = [];
+  const use = (name: string): void => {
+    if (seen.has(name) || !sources.has(name)) return;
+    seen.add(name);
+    pending.push(name);
+  };
+  seed(use);
+  // `skip` jumps over lines already reached.
   const skip = Array.from({ length: n + 1 }, (_, i) => i);
-  const unfed = (i: number): number => {
+  const next = (i: number): number => {
     let root = i;
     while (skip[root] !== root) root = skip[root];
     while (skip[i] !== root) [skip[i], i] = [root, skip[i]];
@@ -680,72 +909,350 @@ function feedingLines(parsed: ParsedLine[], language: ScriptLanguage, runs: bool
   };
   while (pending.length > 0) {
     for (const { from, to } of sources.get(pending.pop()!)!) {
-      for (let i = unfed(from); i <= to; i = unfed(i + 1)) {
-        feeds[i] = true;
+      for (let i = next(from); i <= to; i = next(i + 1)) {
+        fed[i] = true;
         skip[i] = i + 1;
-        useNames(i);
+        lineNames(i, use);
       }
     }
   }
-  return { feeds, assigns };
+  return fed;
+}
+
+/**
+ * Program calls and operators that read a pattern: a regex call, a match or
+ * containment test. The pattern is the first argument, except that
+ * `sig.test(text)` reads its receiver (the capture); the receiver of
+ * `line.includes(sig)` is the text searched, not a pattern.
+ */
+const PATTERN_READER =
+  /\b(?:re|regex)\s*\.\s*\w+\s*\(|\bnew\s+(?:RegExp|Regex)\s*\(|(?<![\w$.])(?:RegExp|Regex)\s*\(|\bRegexp\s*\.\s*(?:new|compile|union)\s*\(|\bPattern\s*\.\s*compile\s*\(|\bpreg_(?:match|match_all|grep|split|quote)\s*\(|\bfnmatch(?:case)?\s*\(|(?<![\w$])([A-Za-z_$][\w$]*)\s*\.\s*test\s*\(|[\w$)\]"'\x60]\s*\.\s*(?:test|match|matchAll|includes|startswith|endswith|search|scan|fullmatch|findall|finditer|contains)\s*\(/g;
+/** Perl, Ruby, and PowerShell match operators: the pattern is on the right. */
+const MATCH_OPERATOR = /[=!]~|(?<![\w-])-[ic]?(?:not)?(?:match|like)\b|\bSelect-String\b/g;
+/** A loop inside a line (a comprehension, a generator): the name of what it walks. */
+const INLINE_LOOP = /\bfor\s+[^\n]{0,80}?\b(?:in|of)\s+([A-Za-z_$][\w$]*)/g;
+/** Python's `needle in haystack`: the needle is the pattern. */
+const IN_TEST = /(?:(?<![\w$])([A-Za-z_]\w*)|""|'')\s+(?:not\s+)?in\s+[A-Za-z_([]/g;
+
+/** The identifiers of the first argument of a call whose arguments start at `from` (at most 200 characters). */
+function firstArgumentEnd(code: string, from: number): number {
+  const limit = Math.min(code.length, from + 200);
+  let depth = 0;
+  let end = from;
+  for (; end < limit; end++) {
+    const c = code[end];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') {
+      if (depth === 0) break;
+      depth--;
+    } else if (c === ',' && depth === 0) break;
+  }
+  return end;
+}
+
+/**
+ * The identifiers in `[start, end)` spans of a text, given in order of
+ * start: overlapping spans are read once, so a line of many readers stays
+ * linear.
+ */
+function spanNames(text: string, spans: [number, number][], out: Set<string>): void {
+  let from = -1;
+  let to = -1;
+  const flush = (): void => {
+    if (to > from) for (const m of text.slice(from, to).matchAll(IDENTIFIER)) out.add(m[0]);
+  };
+  for (const [start, end] of spans) {
+    if (start <= to) to = Math.max(to, end);
+    else {
+      flush();
+      from = start;
+      to = end;
+    }
+  }
+  flush();
+}
+
+interface PatternUses {
+  /** Lines that read a pattern and run nothing. */
+  reader: boolean[];
+  /** The names those lines read as patterns. */
+  names: Set<string>;
+}
+
+/** Program lines that read patterns, and the names they read as patterns. */
+function programPatternUses(parsed: ParsedLine[], runs: boolean[], searches: boolean[], hash: boolean): PatternUses {
+  const n = parsed.length;
+  const reader = new Array<boolean>(n).fill(false);
+  const names = new Set<string>();
+  for (let i = 0; i < n; i++) {
+    const { raw, code, keep } = parsed[i];
+    if (!keep || runs[i]) continue;
+    if (searches[i]) {
+      reader[i] = true;
+      for (const m of code.matchAll(IDENTIFIER)) names.add(m[0]);
+      continue;
+    }
+    const args: [number, number][] = [];
+    for (const m of code.matchAll(PATTERN_READER)) {
+      reader[i] = true;
+      if (m[1] !== undefined) names.add(m[1]);
+      const from = m.index + m[0].length;
+      args.push([from, firstArgumentEnd(code, from)]);
+    }
+    spanNames(code, args, names);
+    const rights: [number, number][] = [];
+    for (const m of raw.matchAll(MATCH_OPERATOR)) {
+      reader[i] = true;
+      const from = m.index + m[0].length;
+      rights.push([from, Math.min(raw.length, from + 200)]);
+    }
+    spanNames(raw, rights, names);
+    // `[s for s in SIGS if re.search(s, t)]`: what the loop walks is read as patterns too.
+    if (reader[i]) for (const m of code.matchAll(INLINE_LOOP)) names.add(m[1]);
+    if (hash) {
+      for (const m of code.matchAll(IN_TEST)) {
+        // `for x in xs` is a loop, not a test.
+        if (/\bfor\s+[\w\s,()[\]]*$/.test(code.slice(Math.max(0, m.index - 80), m.index))) continue;
+        reader[i] = true;
+        if (m[1] !== undefined) names.add(m[1]);
+      }
+    }
+  }
+  return { reader, names };
+}
+
+/** A bare shell line that is only a `[[ ... =~ ... ]]` test: it runs nothing. */
+const SHELL_MATCH_TEST = /^\s*(?:(?:if|elif|while|until|!)\s+)?\[\[\s(?:(?!\]\]|=~)[^;&|<>`])*\s=~\s(?:(?!\]\])[^;&<>`])*\]\](?:\s*;\s*(?:then|do))?\s*$/;
+
+/**
+ * Shell lines that read patterns: a `[[ ... =~ ... ]]` test, whose right side
+ * is a pattern, and the variables in a search command's arguments.
+ */
+function shellPatternUses(parsed: ParsedLine[], bare: (ShellBare | undefined)[], runs: boolean[]): PatternUses & { test: boolean[] } {
+  const n = parsed.length;
+  const reader = new Array<boolean>(n).fill(false);
+  const test = new Array<boolean>(n).fill(false);
+  const names = new Set<string>();
+  for (let i = 0; i < n; i++) {
+    const { raw, keep } = parsed[i];
+    if (!keep || runs[i]) continue;
+    const b = bare[i]!;
+    if (!b.substitution && !b.bare.includes('$(') && SHELL_MATCH_TEST.test(b.bare)) {
+      reader[i] = test[i] = true;
+      for (const m of raw.slice(raw.indexOf('=~')).matchAll(SHELL_VARIABLE)) names.add(m[1]);
+      continue;
+    }
+    SEARCH_COMMAND.lastIndex = 0;
+    if (!SEARCH_COMMAND.test(raw)) continue;
+    const cut = commentStart(raw, 'shell');
+    const t = cut >= 0 ? raw.slice(0, cut) : raw;
+    SEARCH_COMMAND.lastIndex = 0;
+    for (let m = SEARCH_COMMAND.exec(t); m !== null; m = SEARCH_COMMAND.exec(t)) {
+      const end = segmentEnd(t, m.index + m[0].length);
+      reader[i] = true;
+      for (const v of t.slice(m.index, end).matchAll(SHELL_VARIABLE)) names.add(v[1]);
+      SEARCH_COMMAND.lastIndex = Math.max(end, m.index + m[0].length);
+    }
+    SEARCH_COMMAND.lastIndex = 0;
+  }
+  return { reader, names, test };
+}
+
+/** The search-command segments of a shell line, its comment cut: `[start, end)` pairs. */
+function searchSegments(raw: string): [number, number][] {
+  SEARCH_COMMAND.lastIndex = 0;
+  const any = SEARCH_COMMAND.test(raw);
+  SEARCH_COMMAND.lastIndex = 0;
+  if (!any) return [];
+  const cut = commentStart(raw, 'shell');
+  const t = cut >= 0 ? raw.slice(0, cut) : raw;
+  const out: [number, number][] = [];
+  for (let m = SEARCH_COMMAND.exec(t); m !== null; m = SEARCH_COMMAND.exec(t)) {
+    const end = segmentEnd(t, m.index + m[0].length);
+    out.push([m.index, end]);
+    SEARCH_COMMAND.lastIndex = Math.max(end, m.index + m[0].length);
+  }
+  SEARCH_COMMAND.lastIndex = 0;
+  return out;
+}
+
+/** A shell reference to the arguments: `$1`, `${2}`, `$@`, `$*`, `${!n}`, `BASH_ARGV`, `for a; do`. */
+const POSITIONAL = /\$\{?[@*1-9]|\$\{!|\bBASH_ARGV\b|\bfor\s+[A-Za-z_]\w*\s*(?:;|do\b|$)/;
+
+/** `{` minus `}` on a bare shell line, escapes skipped. */
+function braceDelta(bare: string): number {
+  let delta = 0;
+  for (let i = 0; i < bare.length; i++) {
+    const ch = bare[i];
+    if (ch === '\\') i++;
+    else if (ch === '{') delta++;
+    else if (ch === '}') delta--;
+  }
+  return delta;
+}
+
+/**
+ * Shell lines that call a function of this text which only searches for its
+ * arguments: its body runs nothing, holds no here-document or multi-line
+ * quote, and reads its arguments only inside search commands. Such a call,
+ * with one command and no substitution, passes patterns. No function
+ * qualifies when a line of the text that runs a string reads arguments.
+ */
+function shellPatternCalls(parsed: ParsedLine[], bare: (ShellBare | undefined)[], runs: boolean[]): boolean[] {
+  const n = parsed.length;
+  const calls = new Array<boolean>(n).fill(false);
+  for (let i = 0; i < n; i++) if (parsed[i].keep && runs[i] && POSITIONAL.test(parsed[i].raw)) return calls;
+  const searching = new Map<string, boolean>();
+  let current: { name: string; ok: boolean; searched: boolean; depth: number; opened: boolean } | undefined;
+  for (let i = 0; i < n; i++) {
+    if (!parsed[i].keep) continue;
+    const raw = parsed[i].raw;
+    const b = bare[i]!;
+    if (current === undefined) {
+      const def = SHELL_FUNCTION.exec(raw);
+      if (!def) continue;
+      const name = def[1] ?? def[2];
+      current = { name, ok: !searching.has(name), searched: false, depth: 0, opened: false };
+    } else if (!current.opened && !/^\s*\{/.test(b.bare)) {
+      // A definition whose body does not open on the next line is not followed.
+      searching.set(current.name, false);
+      current = undefined;
+      continue;
+    }
+    current.depth += braceDelta(b.bare);
+    if (current.depth > 0) current.opened = true;
+    if (runs[i] || b.open || /<<(?!<)/.test(b.bare)) current.ok = false;
+    let outside = '';
+    let at = 0;
+    for (const [start, end] of searchSegments(raw)) {
+      if (POSITIONAL.test(raw.slice(start, end))) current.searched = true;
+      outside += raw.slice(at, start);
+      at = end;
+    }
+    if (POSITIONAL.test(outside + raw.slice(at))) current.ok = false;
+    if (current.opened && current.depth <= 0) {
+      searching.set(current.name, current.ok && current.searched);
+      current = undefined;
+    }
+  }
+  if (current !== undefined) searching.set(current.name, false);
+  if (![...searching.values()].includes(true)) return calls;
+  let command: string | undefined;
+  for (let i = 0; i < n; i++) {
+    const continued = i > 0 && parsed[i - 1].raw.trimEnd().endsWith('\\');
+    if (!continued) command = parsed[i].keep && !SHELL_FUNCTION.test(parsed[i].raw) ? SHELL_COMMAND_WORD.exec(parsed[i].raw)?.[1] : undefined;
+    if (command === undefined || searching.get(command) !== true || !parsed[i].keep) continue;
+    const b = bare[i]!;
+    calls[i] = soleCommand(b.bare) && !b.substitution && !b.open;
+  }
+  return calls;
+}
+
+/** Calls that only build or read patterns: a line holding no other call can be read as patterns. */
+const PATTERN_ONLY_CALLS = new Set([
+  // regex and containment calls
+  'compile', 'search', 'match', 'fullmatch', 'findall', 'finditer', 'test', 'matchAll', 'includes', 'startswith', 'endswith', 'scan', 'contains', 'RegExp', 'Regexp', 'Regex', 'escape', 'fnmatch', 'fnmatchcase', 'preg_match', 'preg_match_all', 'preg_quote',
+  // collections and plain values
+  'append', 'extend', 'add', 'push', 'insert', 'update', 'set', 'setdefault', 'get', 'Set', 'Map', 'list', 'dict', 'tuple', 'frozenset', 'sorted', 'len', 'any', 'all', 'str', 'repr', 'int', 'lower', 'upper', 'strip', 'lstrip', 'rstrip', 'toLowerCase', 'toUpperCase', 'trim', 'join', 'format', 'items', 'keys', 'values', 'entries', 'freeze', 'from', 'of', 'map', 'filter', 'some', 'every', 'find', 'forEach',
+  // reporting
+  'print', 'log', 'debug', 'info', 'warn', 'warning', 'error',
+]);
+/** Words followed by `(` that are not calls. */
+const NOT_CALLS = new Set(['if', 'elif', 'while', 'for', 'foreach', 'return', 'and', 'or', 'not', 'in', 'is', 'switch', 'catch', 'with', 'function', 'def', 'lambda', 'await', 'typeof', 'yield', 'assert', 'except', 'new', 'else', 'unless', 'until', 'when', 'case', 'my', 'our', 'qw', 'qr', 'q', 'm', 'r', 'f', 'b', 'u']);
+const CALL_NAME = /(?<![\w$])([A-Za-z_$][\w$]*)\s*\(/g;
+
+/** A program line that calls nothing but pattern builders and readers. */
+function onlyPatternCalls(code: string): boolean {
+  for (const m of code.matchAll(CALL_NAME)) if (!NOT_CALLS.has(m[1]) && !PATTERN_ONLY_CALLS.has(m[1])) return false;
+  return true;
 }
 
 function codeLines(text: string, language: ScriptLanguage, firstLine: number, dialect?: Dialect): Lines {
   const all: CodeLine[] = [];
   const behavior: CodeLine[] = [];
   let differs = false;
-  const perl = dialect === 'perl' && language === 'hash';
+  const shell = language === 'shell';
+  const lexDialect = language === 'hash' ? dialect : undefined;
   const { lines } = splitLinesCapped(text);
   const state: LexState = { quote: null, blockComment: false };
   const parsed: ParsedLine[] = [];
   for (const raw of lines) {
     const continued = state.quote !== null || state.blockComment;
     const inString = state.quote !== null;
-    const code = language === 'shell' ? raw : stripLine(raw, state, language, perl);
+    const code = shell ? raw : stripLine(raw, state, language, lexDialect);
     const trimmed = raw.trim();
-    const comment =
-      trimmed === '' || (language === 'shell' ? trimmed.startsWith('#') && !trimmed.startsWith('#!') : !inString && code.trim() === '');
+    const comment = trimmed === '' || (shell ? trimmed.startsWith('#') && !trimmed.startsWith('#!') : !inString && code.trim() === '');
     parsed.push({ raw, code, continued, keep: !comment });
   }
-  // Which lines run a string, and which assign what such a line runs: both
-  // keep their strings in the behavior view.
-  const isRunner = language === 'shell' ? shellRuns : programRunner(parsed, dialect !== undefined);
-  const runs = parsed.map((p) => p.keep && isRunner(language === 'shell' ? p.raw : p.code));
-  const calls = language === 'shell' ? shellFunctionCalls(parsed, runs) : undefined;
-  if (calls) for (let i = 0; i < runs.length; i++) runs[i] ||= calls.runner[i] && parsed[i].keep;
-  const { feeds, assigns } = feedingLines(parsed, language, runs);
+  const n = parsed.length;
+  const bare = shell ? parsed.map((p) => (p.keep ? shellBare(p.raw) : undefined)) : [];
+  // Which lines run a string, which read patterns, and which build a value
+  // that either reads: a string is kept whole where code runs it, removed
+  // where it only feeds patterns, and otherwise read with a barrier in its
+  // regex syntax.
+  const runners = shell ? { runs: shellRunners(parsed, bare), searches: [] } : programRunners(parsed, lexDialect);
+  const { runs } = runners;
+  const { sources, assigns } = valueSources(parsed, language, bare);
+  const patterns = shell ? shellPatternUses(parsed, bare, runs) : programPatternUses(parsed, runs, runners.searches, language === 'hash');
+  const lineNames = (i: number, use: (name: string) => void): void => {
+    const p = parsed[i];
+    if (shell) for (const m of p.raw.matchAll(SHELL_VARIABLE)) use(m[1]);
+    else for (const m of p.code.matchAll(IDENTIFIER)) use(m[0]);
+    for (const m of p.raw.matchAll(INTERPOLATED)) use(m[1]);
+  };
+  const runFed = reach(n, sources, (use) => {
+    for (let i = 0; i < n; i++) {
+      if (!parsed[i].keep) continue;
+      if (runs[i]) lineNames(i, use);
+      if (shell) {
+        const command = SHELL_VARIABLE_COMMAND.exec(parsed[i].raw);
+        if (command) use(command[1]);
+      }
+    }
+  }, lineNames);
+  // A value read as patterns is followed back only through lines that build
+  // it from literals and pattern calls: a value computed by another call
+  // (`for f in os.walk(root)`) is data, not a list of patterns.
+  const patternLineNames = (i: number, use: (name: string) => void): void => {
+    if (shell ? bare[i] !== undefined && soleCommand(bare[i]!.bare) && !bare[i]!.substitution : onlyPatternCalls(parsed[i].code)) lineNames(i, use);
+  };
+  const patternFed = reach(n, sources, (use) => {
+    for (const name of patterns.names) use(name);
+  }, patternLineNames);
+  const patternCalls = shell ? shellPatternCalls(parsed, bare, runs) : [];
+  const shellTest: boolean[] | undefined = 'test' in patterns ? (patterns.test as boolean[]) : undefined;
   let lastRunner = -Infinity;
-  const nextRunner = new Array<number>(parsed.length).fill(Infinity);
-  for (let i = parsed.length - 1, next = Infinity; i >= 0; i--) {
+  const nextRunner = new Array<number>(n).fill(Infinity);
+  for (let i = n - 1, next = Infinity; i >= 0; i--) {
     if (runs[i]) next = i;
     nextRunner[i] = next;
   }
-  for (let i = 0; i < parsed.length; i++) {
+  for (let i = 0; i < n; i++) {
     const { raw, code, continued, keep } = parsed[i];
     if (runs[i]) lastRunner = i;
     if (!keep) continue;
-    // In shell a string is an argument of the command on its line; it is a
-    // pattern only on a line whose one command is an assignment (a pattern
-    // list), a `=~` test, or a call to a function of this text that does not
-    // run its arguments, and search-command arguments are removed whatever
-    // this says. In a program, a string is a pattern unless code near it, or
-    // code that its assignment feeds, runs it.
-    const keepStrings =
-      runs[i] ||
-      feeds[i] ||
-      (calls !== undefined
-        ? !assigns[i] && !calls.local[i] && !shellPatternTest(raw)
-        : i - lastRunner <= RUNNER_BEFORE || nextRunner[i] - i <= RUNNER_AFTER);
     const line: CodeLine = { n: firstLine + i, text: raw, code };
     all.push(line);
-    const plainText = withoutPatterns(raw, language, !continued, keepStrings, perl);
-    const plainCode = language === 'shell' ? plainText : withoutPatterns(code, language, false, keepStrings, perl);
+    // A `[[ ... =~ ... ]]` test runs nothing: all it holds is a pattern.
+    if (shellTest?.[i]) {
+      differs = true;
+      continue;
+    }
+    let mode: StringMode;
+    if (runs[i] || runFed[i]) mode = 'keep';
+    else if (shell ? (patternFed[i] && assigns[i]) || patternCalls[i] : (patternFed[i] || patterns.reader[i]) && onlyPatternCalls(code)) mode = 'remove';
+    else if (!shell && (i - lastRunner <= RUNNER_BEFORE || nextRunner[i] - i <= RUNNER_AFTER)) mode = 'keep';
+    else mode = 'barrier';
+    const plainText = withoutPatterns(raw, language, !continued, mode, lexDialect, runs[i]);
+    const plainCode = shell ? plainText : withoutPatterns(code, language, false, mode, lexDialect, runs[i]);
     if (plainText === raw && plainCode === code) {
       behavior.push(line);
       continue;
     }
     differs = true;
-    if (plainText.trim() !== '') behavior.push({ n: line.n, text: plainText, code: plainCode });
+    // The line, and each later piece of a string read with a barrier, are
+    // read as lines of their own, so no rule combines the pieces of a pattern.
+    for (const piece of plainText.split(BARRIER)) if (piece.trim() !== '') behavior.push({ n: line.n, text: piece, code: shell ? piece : plainCode });
   }
   return { all, behavior, differs };
 }
@@ -1023,6 +1530,15 @@ const riskyPipeToShell: Matcher = (lines) => {
 const PROCESS_CALL =
   /(?:\bsubprocess\.(?:run|call|Popen|check_call|check_output)|\bos\.(?:system|popen|startfile|exec\w*|spawn\w*)|(?<![\w.])Popen|\b(?:execFile|execFileSync|spawn|spawnSync|execSync)|(?<![\w.])exec)/;
 const PROCESS_START = new RegExp(`${PROCESS_CALL.source}\\s*\\(|\\bStart-Process\\b|\\bShellExecute\\w*\\s*\\(|\\bWScript\\.Shell\\b`);
+/** Every runner call on a line, to count them. */
+let RUNNER_HEADS: RegExp | undefined;
+/** How many runner calls a program line holds, counting up to two. */
+function runnerHeads(code: string): number {
+  RUNNER_HEADS ??= new RegExp(`${PROCESS_START.source}|${CODE_SINK.source}|${OTHER_RUNNER.source}`, 'g');
+  let count = 0;
+  for (const _ of code.matchAll(RUNNER_HEADS)) if (++count > 1) break;
+  return count;
+}
 const LAUNCHER =
   String.raw`(?:start|START|Start-Process|open|xdg-open|wine|rundll32|regsvr32|msiexec\s+\/i|cmd(?:\.exe)?\s+\/c|powershell(?:\.exe)?(?:\s+-File)?|bash|sh|python[0-9.]*|node|chmod\s+\+x|sys\.executable)`;
 
@@ -1414,7 +1930,7 @@ const persistence: Matcher = (lines) => {
     // The persisted command is written on this line or, from a program that
     // opened the file here, on the next few lines.
     const window = lines.slice(i, i + 4).map((l) => l.text);
-    if (window.some((w) => PERSIST_WRITE.test(w) && PERSIST_PAYLOAD.test(w.replace(/\bcrontab\s+-l\b[^|;&]*/g, '')))) {
+    if (window.some((w) => PERSIST_WRITE.test(w) && PERSIST_PAYLOAD.test(w.replace(/\bcrontab\s+-l\b[^|;&\n]*/g, '')))) {
       return { line: lines[i], detail: target[0] };
     }
   }

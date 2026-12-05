@@ -37,7 +37,9 @@ All notable changes to Casefile are recorded here.
     supported subset (anchors, aliases, tags, directives, merge and complex
     keys, top-level flow collections, multi-line plain or quoted scalars
     inside the declaration, a key declared twice, deep nesting) is a
-    `scan/manifest-unparseable` gap;
+    `scan/manifest-unparseable` gap, as is another key's quoted value that
+    never closes or whose lines read as the declaration; `''` inside a
+    single-quoted value is a quote;
   - an agent with `permissionMode: bypassPermissions` is reported
     (`capability/settings-permission-bypass`, warning);
   - skill paths listed in `plugin.json` `skills` or a marketplace entry are
@@ -76,31 +78,36 @@ All notable changes to Casefile are recorded here.
   Python bytecode without source, and whitespace padding in model-facing
   text.
 
-  Each rule first runs on the line without its detection patterns: comments,
-  the arguments of search commands (`grep`, `rg`, `Select-String`,
-  `findstr`) and pattern calls (`re.search(...)`, `.includes(...)`), regex
-  literals, and strings that read as a regex where no code runs them. A
-  string is kept, however it reads, where code runs it:
-  - in a program, on a line within two lines before or three after a
-    process call, an `eval`-like code sink, `shell=True`, Ruby or Perl
-    `system`, `exec`, `qx`, `%x`, or (in Ruby and Perl) backticks, PHP's
-    shell functions, or PowerShell's `Invoke-Expression`, or one of these
-    under another name (`sh = os.system`, `from subprocess import run as
-    go`, `const { exec: go } = require('child_process')`);
-  - in a program or shell, on a line that assigns a name such a call uses,
-    directly or through other assignments and `for` loops, with the rest of
-    a bracketed value;
-  - in shell, on every line except one whose only command is an
-    assignment (with an array's element lines), a `[[ ... =~ ... ]]` test,
-    or a call to a function of the same script that does not run its
-    arguments; quoted text such as `"a | sh"` does not by itself make a
-    line run a string, but `$(...)` and backticks in double quotes do.
+  Each rule first runs on the line without its detection patterns:
+  - comments, regex literals, and the arguments of search commands (`grep`,
+    `rg`, `ugrep`, `ack`, `semgrep`, `Select-String`, `findstr`) and pattern
+    calls (`re.search(...)`, `.includes(...)`) are removed;
+  - a string that reads as a regex is cut at its regex syntax: the line keeps
+    the piece before the first cut and each later piece is read as a line of
+    its own, so `curl .* \| sh` falls apart while a command with `#.*` tacked
+    on stays whole up to the `#`;
+  - a string is removed whole only where it feeds a pattern reader (a regex
+    call, a match or containment test, a search command's arguments or argv,
+    a `[[ ... =~ ... ]]` test) through values built only from literals and
+    pattern calls, or is passed to a function of the same script that reads
+    its arguments only in search commands;
+  - a string is kept whole where code runs it: on a line that runs a string,
+    on a line that builds a value such a line uses, and in a program within
+    two lines before or three after such a line. Runners include process
+    calls, code sinks, `shell=True`, `system`, `exec`, `qx`, `%x`,
+    `Kernel.system`, Ruby and Perl backticks, PHP's shell functions,
+    `Invoke-Expression`, `execa`, `shell.exec`, `require("child_process")`
+    and `__import__("os")` calls, `create_subprocess_shell`, these under
+    another name (including `from subprocess import *` and `await
+    import("child_process")`), and in shell `sh -c`, `eval`, `source`, `.`,
+    pipes and here-strings into an interpreter, command substitutions, and
+    calls to a function of the same script that runs its arguments.
 
-  In Perl, `qx#...#`, `m{...}`, `s|a|b|`, and `/.../` matches are strings,
-  so a `#` inside them does not start a comment. A match found only once
-  detection patterns are put back is a warning "(in a detection pattern)".
-  A match in a
-  human-facing document (a README-like file that its skill's `SKILL.md`
+  In Perl, quote-like operators with any delimiter and `/.../` matches are
+  strings, as are Ruby percent literals and backticks in both, so a `#`
+  inside them does not start a comment. A match found only once detection
+  patterns are put back is a warning "(in a detection pattern)". A match in
+  a human-facing document (a README-like file that its skill's `SKILL.md`
   does not name), or in a code block presented as an example to avoid, is
   also a warning. A line that is only a triple-backtick span
   (```` ```cmd``` ````) is read as a one-line code block.
