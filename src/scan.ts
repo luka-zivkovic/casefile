@@ -14,6 +14,7 @@ import { resourceCheck } from './checks/resources.js';
 import { structuralCheck } from './checks/structural.js';
 import { supplyChainCheck } from './checks/supplychain.js';
 import { surfacesCheck } from './checks/surfaces.js';
+import { threatsCheck } from './checks/threats.js';
 
 const CHECKS = [
   structuralCheck,
@@ -23,6 +24,7 @@ const CHECKS = [
   surfacesCheck,
   supplyChainCheck,
   injectionCheck,
+  threatsCheck,
 ];
 
 export const INCOMPLETE_ANALYSIS_RULES = new Set([

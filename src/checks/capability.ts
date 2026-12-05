@@ -10,6 +10,7 @@ import { parseFrontmatter } from '../frontmatter.js';
 import type { Finding } from '../types.js';
 import { isBinaryFile } from '../walk.js';
 import { finding, readTextChecked, relTo, splitLinesCapped, truncationFinding, type CheckContext } from './context.js';
+import { detectThreats } from './threats.js';
 
 const SCRIPT_EXTENSIONS = new Set([
   '.sh', '.bash', '.zsh', '.py', '.js', '.mjs', '.cjs', '.ts', '.rb', '.pl', '.ps1',
@@ -200,6 +201,7 @@ export function scanText(
       }
     }
   }
+  findings.push(...detectThreats(text, relFile, context, language, line === undefined ? {} : { line }));
   return findings;
 }
 
