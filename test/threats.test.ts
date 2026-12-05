@@ -793,6 +793,7 @@ describe('review regressions: seventh pass', () => {
     // bash ends `<<EOF"X"` at a line `EOFX`: what follows is shell again.
     expect(code(`python3 - <<EOF"X"\nprint(1)\nEOFX\n${value}grep -q "$X" f\nsu -c "$X"\n`, 'shell')).toContain('capability/reverse-shell');
     expect(code(`sed -n p f; echo "${split}" | at now\n`, 'shell')).toContain('capability/download-execute');
+    expect(code(`${value}grep -q "$X" f\ncat <<EOF | sh\nsu -c "$X"\nEOF\n`, 'shell')).toContain('capability/reverse-shell');
     for (const trick of ['(( a << b ))', 'echo "<<y"']) {
       const text = `${value}${trick}\ngrep -q "$X" f\nsu -c "$X"\n`;
       expect(code(text, 'shell'), text).toContain('capability/reverse-shell');

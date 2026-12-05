@@ -1519,12 +1519,15 @@ function codeLines(text: string, language: ScriptLanguage, firstLine: number, di
   const bare = shell ? parsed.map((p) => (p.keep ? shellBare(p.raw) : undefined)) : [];
   // Here-document bodies: the command each feeds, or undefined.
   const heredoc: (string | undefined)[] = new Array(n).fill(undefined);
+  /** Here-document lines that a shell runs as commands: `bash <<EOF`, `cat <<EOF | sh`. */
+  const heredocCommands = new Array<boolean>(n).fill(false);
   const localFunctions = new Set<string>();
   /** Here-document bodies fed to Python, Ruby, Perl, or Node, read as code in that language: first line -> body. */
   const programBodies = new Map<number, { to: number; language: ScriptLanguage; dialect?: Dialect }>();
   if (shell) {
     let terminator: string | undefined;
     let feeds = '';
+    let commands = false;
     let from = -1;
     const closeBody = (to: number): void => {
       const program = HEREDOC_LANGUAGES.find(([re]) => re.test(feeds));
@@ -1536,7 +1539,10 @@ function codeLines(text: string, language: ScriptLanguage, firstLine: number, di
         if (raw.trim() === terminator) {
           terminator = undefined;
           closeBody(i - 1);
-        } else heredoc[i] = feeds;
+        } else {
+          heredoc[i] = feeds;
+          heredocCommands[i] = commands;
+        }
         continue;
       }
       const def = SHELL_FUNCTION.exec(raw);
@@ -1547,6 +1553,7 @@ function codeLines(text: string, language: ScriptLanguage, firstLine: number, di
       terminator = open.terminator;
       const before = shellSegments(raw.slice(0, open.index));
       feeds = commandHead(before[before.length - 1].text)?.head ?? '';
+      commands = SHELL_HEAD.test(feeds) || (bare[i] !== undefined && SHELL_RUNNER.test(bare[i]!.bare));
       from = i + 1;
     }
     if (terminator !== undefined) closeBody(n - 1);
@@ -1572,7 +1579,7 @@ function codeLines(text: string, language: ScriptLanguage, firstLine: number, di
       if (!parsed[i].keep) continue;
       if (runs[i]) lineNames(i, use);
       // A here-document fed to a shell is commands; any other is text.
-      const commands = heredoc[i] === undefined || SHELL_HEAD.test(heredoc[i]!);
+      const commands = heredoc[i] === undefined || heredocCommands[i];
       if (shell && commands && !runs[i] && !assigns[i] && !shellTest?.[i] && !bare[i]!.open) handOffNames(parsed[i].raw, localFunctions, use);
     }
   }, lineNames);
