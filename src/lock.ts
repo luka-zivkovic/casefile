@@ -14,7 +14,7 @@ import {
   type CapabilityEntry,
   type CapabilityEvidence,
 } from './capabilities.js';
-import { canonicalReportContent, canonicalizeFinding, markControls } from './report.js';
+import { canonicalReportContent, canonicalizeFinding, hasUnmarkedControls, sanitizeText } from './report.js';
 import { INCOMPLETE_ANALYSIS_RULES, scanArtifact } from './scan.js';
 import type { ArtifactType, Finding, Report, ReportPolicy, Severity } from './types.js';
 
@@ -282,10 +282,14 @@ function parseFinding(value: unknown, label: string): Finding {
   if (path.posix.isAbsolute(file)) {
     throw new LockValidationError(`${label}.file must be relative to the artifact`);
   }
+  // Casefile writes paths with every control character marked, and messages sanitized.
+  if (hasUnmarkedControls(file)) throw new LockValidationError(`${label}.file holds control characters`);
+  const message = requireString(finding.message, `${label}.message`);
+  if (sanitizeText(message) !== message) throw new LockValidationError(`${label}.message holds control characters`);
   const parsed: Finding = {
-    ruleId: requireString(finding.ruleId, `${label}.ruleId`),
+    ruleId: requireCleanText(finding.ruleId, `${label}.ruleId`),
     severity,
-    message: requireString(finding.message, `${label}.message`),
+    message,
     file,
   };
   if (finding.line !== undefined) {
@@ -312,7 +316,8 @@ function parseEvidence(value: unknown, label: string): CapabilityEvidence {
   if (path.posix.isAbsolute(file) || file.split('/').includes('..')) {
     throw new LockValidationError(`${label}.file must be relative to the artifact and stay inside it`);
   }
-  const parsed: CapabilityEvidence = { ruleId: requireString(evidence.ruleId, `${label}.ruleId`), file };
+  if (hasUnmarkedControls(file)) throw new LockValidationError(`${label}.file holds control characters`);
+  const parsed: CapabilityEvidence = { ruleId: requireCleanText(evidence.ruleId, `${label}.ruleId`), file };
   if (evidence.line !== undefined) {
     if (!Number.isInteger(evidence.line) || (evidence.line as number) < 1) {
       throw new LockValidationError(`${label}.line must be a positive integer`);
@@ -325,7 +330,7 @@ function parseEvidence(value: unknown, label: string): CapabilityEvidence {
 /** Manifest text as Casefile writes it: sanitized, and no longer than a clipped text. */
 function requireCleanText(value: unknown, label: string): string {
   const text = requireString(value, label);
-  if (markControls(text) !== text) throw new LockValidationError(`${label} holds control characters`);
+  if (hasUnmarkedControls(text)) throw new LockValidationError(`${label} holds control characters`);
   if (text.length > MAX_STORED_TEXT) throw new LockValidationError(`${label} is longer than ${MAX_STORED_TEXT} characters`);
   return text;
 }

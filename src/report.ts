@@ -13,18 +13,35 @@ const ANSI_ESCAPES = /\u001B\[[0-9;?]*[ -\/]*[@-~]|\u001B[@-_]/g;
 /** C0 control chars and DEL: removed from message text (newlines and tabs first collapse to a space). */
 const CONTROL_CHARS = /[\u0000-\u001F\u007F]/g;
 /**
- * C1 controls (U+009B is a one-byte CSI on some terminals), bidirectional
- * marks, overrides, and isolates that can reorder how a line displays, and
- * invisible format characters (zero-width spaces and joiners, word joiners,
- * the byte-order mark, interlinear annotation): shown as a visible
- * `<U+XXXX>` marker, so two names that differ only by one stay distinct.
+ * C1 controls (U+009B is a one-byte CSI on some terminals), format characters
+ * (bidirectional marks, overrides, and isolates, zero-width spaces and
+ * joiners, the byte-order mark, tag characters), and every other default
+ * ignorable code point (soft hyphens, variation selectors, fillers): shown as
+ * a visible `<U+XXXX>` marker, so two names that differ only by one stay
+ * distinct and nothing reorders or hides how a line reads.
  */
-const MARKED_CHARS = /[\u0080-\u009F\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB]/g;
+const MARKED_CHARS = /[\u0080-\u009F\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
 /** Every character MARKED_CHARS marks, plus C0 controls, DEL, and the line and paragraph separators. */
-const ALL_MARKED_CHARS = /[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB]/g;
+const ALL_MARKED_CHARS = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029]/gu;
+/** A literal `<` that would read as the start of a marker. */
+const MARKER_LOOKALIKE = /<(?=U\+[0-9A-F]{4,6}>)/g;
+const MARKER = /<U\+([0-9A-F]{4,6})>/g;
 
 function marker(ch: string): string {
-  return `<U+${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}>`;
+  return `<U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}>`;
+}
+
+/** A visible character that a text or emoji presentation selector may follow. */
+const SELECTOR_BASE = /[^\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]$/u;
+
+/**
+ * Whether `ch` at `offset` is one text or emoji presentation selector (U+FE0E,
+ * U+FE0F) right after a visible character, as in an emoji such as U+26A0 U+FE0F: it changes how that
+ * character is drawn, not what the line says, so a message keeps it as it is.
+ * A selector after another invisible character, or at the start, is marked.
+ */
+function isPresentationSelector(ch: string, offset: number, text: string): boolean {
+  return (ch === '\uFE0E' || ch === '\uFE0F') && SELECTOR_BASE.test(text.slice(Math.max(0, offset - 2), offset));
 }
 
 function compareText(a: string, b: string): number {
@@ -35,26 +52,46 @@ function compareText(a: string, b: string): number {
  * Sanitize untrusted text (finding messages quote artifact content verbatim)
  * so it cannot forge report lines or emit terminal escape sequences:
  * newlines/tabs collapse to a single space, ANSI escapes and other C0 control
- * characters are stripped, and C1 controls, bidi controls, and invisible
- * format characters become a visible `<U+XXXX>` marker.
+ * characters are stripped, and C1 controls, format characters, and other
+ * invisible characters become a visible `<U+XXXX>` marker (except a single
+ * presentation selector after a visible character, as in an emoji such as U+26A0 U+FE0F). Applying it
+ * again changes nothing.
  */
 export function sanitizeText(text: string): string {
   return text
     .replace(ANSI_ESCAPES, '')
     .replace(/[\r\n\t\u2028\u2029]+/g, ' ')
     .replace(CONTROL_CHARS, '')
-    .replace(MARKED_CHARS, marker);
+    .replace(MARKED_CHARS, (ch: string, offset: number, text: string) =>
+      isPresentationSelector(ch, offset, text) ? ch : marker(ch),
+    );
 }
 
 /**
  * Mark untrusted names and commands without removing anything: every control,
- * bidi, and invisible format character becomes a `<U+XXXX>` marker. Used for
- * finding paths and capability manifest text, where removing a character
- * could merge two names into one, or turn a file name into `..` or an
- * absolute path. The result is unchanged by `sanitizeText`.
+ * format, and invisible character becomes a `<U+XXXX>` marker, and a literal
+ * `<` that starts what reads as a marker becomes `<U+003C>`, so the result
+ * maps back to exactly one original (`unmarkControls`). Used for finding paths
+ * and capability manifest text, where removing a character could merge two
+ * names into one, or turn a file name into `..` or an absolute path. Apply it
+ * once, to raw text.
  */
 export function markControls(text: string): string {
-  return text.replace(ALL_MARKED_CHARS, marker);
+  return text.replace(MARKER_LOOKALIKE, '<U+003C>').replace(ALL_MARKED_CHARS, marker);
+}
+
+/** The original of text that `markControls` produced (for SARIF URIs, which name the real file). */
+export function unmarkControls(text: string): string {
+  return text.replace(MARKER, (_, hex: string) => {
+    const code = parseInt(hex, 16);
+    return code <= 0x10ffff ? String.fromCodePoint(code) : _;
+  });
+}
+
+/** Whether text holds a character that `markControls` would mark (text from a lock is checked with it). */
+export function hasUnmarkedControls(text: string): boolean {
+  ALL_MARKED_CHARS.lastIndex = 0;
+  return ALL_MARKED_CHARS.test(text);
 }
 
 function sanitizeFinding(f: Finding): Finding {

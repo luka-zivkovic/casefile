@@ -351,6 +351,34 @@ reference (read 2026-12-06) lists ten events without matcher support and
 reads a matcher of only letters, digits, `_`, `-`, spaces, `,`, and `|` as
 exact names, anything else as an unanchored JavaScript regular expression.
 
+A fourth independent review reproduced nine more defects, fixed in the
+commit that follows it. Casefile now:
+
+- reads `\k` as a plain `k` in a matcher with no named group, and a legacy
+  octal escape (`\011`) with its digits, so `\k<x|.*|>Bash` and
+  `Bash|\011{0}` read as `all`;
+- keeps every tool of a grant list that also holds items that are not
+  names (`- [Bash]`), and still reports the list as not read;
+- reads mining-pool hosts on any code line of the unit, after credentials
+  (`stratum+tcp://user:pass@host`), with subdomains of a known pool, and
+  written as an IPv4 address;
+- does not read a version number as an address (`VERSION="2.1.0.4"`,
+  `>=18.1.0.2`, `bar@1.0.0.0`), while an assigned address (`C2=…`) stays;
+- marks every default-ignorable character (soft hyphens, tag characters,
+  variation selectors) and writes a literal `<U+…>` as `<U+003C>U+…>`, so
+  a written marker and the character it names stay apart; SARIF URIs name
+  the real file, and `verify` refuses a lock whose finding text holds raw
+  control characters;
+- looks for a plain network call outside the text of a download that reads
+  as text (the quoted string around it, or the download and its URL), and
+  lets such a download hide no network call.
+
+It also reads a null or empty tool grant (`tools:`, `tools: ~`,
+`tools: null`) as absent, so an agent with one inherits every tool, not a
+tool named `null`. ASSUMPTION: Claude Code reads a null grant as it reads an
+omitted field. A finding message keeps one emoji presentation selector
+(U+FE0F) after a visible character.
+
 Known limits that remain:
 
 - Subjects name files, so a rename reads as one entry removed and another
@@ -376,8 +404,8 @@ Known limits that remain:
 - A hook matcher that is an enumerated alternation of every letter, and
   environment variables in a server's configuration (`NODE_OPTIONS`,
   `LD_PRELOAD`), are not read.
-- A file name that holds a literal `<U+202E>` reads the same as one that
-  holds the override itself.
+- An address-shaped number with no version marker before it (`build
+  10.0.1.5`, an OID) is read as an address.
 - Lock validation checks form, not facts: evidence is not cross-checked
   against the locked findings, so a hand-edited lock with a recomputed
   digest can carry evidence that no finding supports.

@@ -199,6 +199,33 @@ function lineFacts(ruleId: string, line: string, relFile: string): CapabilityFac
   return [];
 }
 
+/**
+ * The text a download that reads as text occupies: the quoted string it sits
+ * in, or, outside quotes, the match up to the end of the first URL after it.
+ */
+function textSpan(line: string, start: number, end: number): [number, number] {
+  for (const quote of ['"', "'", '`']) {
+    let count = 0;
+    let open = -1;
+    for (let k = 0; k < start; k++) {
+      if (line[k] === quote && line[k - 1] !== '\\') {
+        count++;
+        open = k;
+      }
+    }
+    if (count % 2 === 0) continue;
+    let close = start;
+    while (close < line.length && !(line[close] === quote && line[close - 1] !== '\\')) close++;
+    return [open, Math.min(line.length, close + 1)];
+  }
+  // The download's own URL sits inside the match (`curl URL | sh`) or just after it (`bash <(curl -s URL)`).
+  const scheme = line.indexOf('://', start);
+  if (scheme === -1 || scheme > end + 200) return [start, end];
+  let urlEnd = scheme + 3;
+  while (urlEnd < line.length && !/[\s"'`)]/.test(line[urlEnd])) urlEnd++;
+  return [start, urlEnd];
+}
+
 /** The line with each span replaced by spaces, so what is left keeps its positions. */
 function blankSpans(line: string, spans: ReadonlyArray<[number, number]>): string {
   let out = line;
@@ -242,7 +269,9 @@ export function scanText(
     const textSpans: Array<[number, number]> = [];
     for (const rule of LINE_RULES) {
       if (rule.ruleId === 'capability/network-call' && networkSubsumedHere) continue;
-      if (!(rule.matcher ? rule.matcher(current) : rule.pattern!.test(current))) continue;
+      // On a line whose download reads as text, the plain network call is looked for outside that text.
+      const subject = rule.ruleId === 'capability/network-call' && textHere ? blankSpans(current, textSpans) : current;
+      if (!(rule.matcher ? rule.matcher(subject) : rule.pattern!.test(subject))) continue;
       const textOnly =
         language !== 'shell' &&
         SHELL_DOWNLOAD_RULES.has(rule.ruleId) &&
@@ -251,12 +280,13 @@ export function scanText(
       if (textOnly) {
         textHere = true;
         const m = rule.pattern?.exec(current);
-        textSpans.push(m ? [m.index, m.index + m[0].length] : [0, current.length]);
+        textSpans.push(m ? textSpan(current, m.index, m.index + m[0].length) : [0, current.length]);
       }
       if (!seen.has(rule.ruleId)) {
         seen.add(rule.ruleId);
-        // Only the line that reports the download hides the plain network-call finding.
-        if (SHELL_DOWNLOAD_RULES.has(rule.ruleId)) networkSubsumedHere = true;
+        // Only the line that reports the download hides the plain network-call finding; a download
+        // that reads as text hides only the call in its own text (looked for outside it above).
+        if (SHELL_DOWNLOAD_RULES.has(rule.ruleId) && !textOnly) networkSubsumedHere = true;
         const f = finding(
           rule.ruleId,
           textOnly ? 'warning' : rule.severity,
@@ -273,12 +303,7 @@ export function scanText(
       // A download that reads as text adds no facts here. The line's plain network call adds the
       // hosts outside that text, if a call is still there; other matches (a secret read) still add theirs.
       if (!target || textOnly) continue;
-      if (textHere && rule.ruleId === 'capability/network-call') {
-        const rest = blankSpans(current, textSpans);
-        if (rule.pattern!.test(rest)) withCapability(target, ...lineFacts(rule.ruleId, rest, relFile));
-        continue;
-      }
-      withCapability(target, ...lineFacts(rule.ruleId, current, relFile));
+      withCapability(target, ...lineFacts(rule.ruleId, subject, relFile));
     }
   }
   findings.push(...detectThreats(text, relFile, context, language, line === undefined ? { dialect } : { line, dialect }));
@@ -377,6 +402,9 @@ function sameToolNames(a: string, b: string): boolean {
   return toolNames(a).join('\n') === toolNames(b).join('\n');
 }
 
+/** A declaration line whose value is a plain (unquoted) YAML null. */
+const PLAIN_NULL = /:[ \t]+(?:null|Null|NULL|~)[ \t]*(?:#.*)?$/;
+
 /**
  * The tool grant under `key`, read both with the tolerant parser
  * (`frontmatter`, or `undefined` when it could not read the frontmatter) and
@@ -384,7 +412,9 @@ function sameToolNames(a: string, b: string): boolean {
  * YAML reading wins (`tools: Read,` continued by `  Bash` on the next line is
  * one plain scalar); where they agree, the tolerant text is kept so messages
  * stay as they were. A form the subset reader does not follow, or a list
- * with items that are not strings, is reported as unreadable.
+ * with items that are not strings, is reported as unreadable; for such a
+ * list the tolerant reading is kept, since it keeps every item's text. A
+ * null or empty grant reads as absent.
  */
 export function declaredTools(text: string, frontmatter: Record<string, string> | undefined, key: string): DeclaredTools {
   const tolerant = frontmatter !== undefined && Object.prototype.hasOwnProperty.call(frontmatter, key) ? frontmatter[key] : undefined;
@@ -392,6 +422,11 @@ export function declaredTools(text: string, frontmatter: Record<string, string> 
   if (declared === undefined) return tolerant === undefined ? { present: false } : { present: true, tools: tolerant || undefined };
   if ('unreadable' in declared) return { present: true, tools: tolerant || undefined, unreadable: declared.line };
   const value = declared.value;
+  // ASSUMPTION: a null or empty grant (`tools:`, `tools: ~`, `tools: null`, `tools: ""`) reads as one that
+  // is not there, as an omitted field does (an agent then inherits every tool), not as a tool named `null`.
+  // The subset reader keeps a plain `null` or `~` as text, so its own line says whether it was quoted.
+  const plainNull = typeof value === 'string' && PLAIN_NULL.test(text.split(/\r\n|\r|\n/, declared.line)[declared.line - 1] ?? '');
+  if (value === null || plainNull || (typeof value === 'string' && value.trim() === '')) return { present: false };
   let yaml: string | undefined;
   let odd = false;
   if (typeof value === 'string') yaml = value;
@@ -401,7 +436,10 @@ export function declaredTools(text: string, frontmatter: Record<string, string> 
     odd = names.length !== value.length;
     yaml = names.join(', ');
   } else if (value !== null) odd = true;
-  const tools = yaml === undefined || (tolerant !== undefined && sameToolNames(tolerant, yaml)) ? tolerant : yaml;
+  // A list with items that are not strings is reported; its tolerant reading, which keeps those
+  // items' text (`- [Bash]`), is kept when there is one, so no tool drops out of the grant.
+  const keepTolerant = yaml === undefined || (tolerant !== undefined && (odd ? tolerant.trim() !== '' : sameToolNames(tolerant, yaml)));
+  const tools = keepTolerant ? tolerant : yaml;
   const out: DeclaredTools = { present: true };
   if (tools !== undefined && tools.trim() !== '') out.tools = tools;
   if (odd) out.unreadable = declared.line;

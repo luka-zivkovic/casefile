@@ -2463,8 +2463,10 @@ export function detectThreats(text: string, relFile: string, context: string, la
       const hosts = new Map<string, CapabilityFact>();
       for (const l of behavior) {
         if (hosts.size > MAX_SUBJECTS_PER_FINDING) break;
-        if (!l.text.includes('://') && !l.text.includes('/dev/') && !DOTTED_QUAD.test(l.text)) continue;
-        for (const fact of threatNetworkFacts(l.text)) if (fact.subject !== 'unknown' && !hosts.has(fact.subject)) hosts.set(fact.subject, fact);
+        if (!l.text.includes('://') && !l.text.includes('/dev/') && !DOTTED_QUAD.test(l.text) && !MINER_POOL.test(l.text)) continue;
+        for (const fact of threatNetworkFacts(l.text, { serviceHosts: minerHosts(l.text) })) {
+          if (fact.subject !== 'unknown' && !hosts.has(fact.subject)) hosts.set(fact.subject, fact);
+        }
       }
       unitHosts = [...hosts.values()];
     }
@@ -2508,13 +2510,21 @@ export function detectThreats(text: string, relFile: string, context: string, la
 const SERVICE_SIGNALS = new Set(['capability/drop-endpoint', 'capability/tunnel-connection', 'capability/tunnel-endpoint', 'capability/crypto-miner']);
 
 const DOTTED_QUAD = /\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/;
-/** Mining-pool hosts on a line: a `stratum+…://` host or a known pool domain. */
-const MINER_HOST =
-  /stratum\+(?:tcp|ssl|tls):\/\/([A-Za-z0-9.-]{1,253})|\b((?:[A-Za-z0-9-]{1,63}\.)?(?:minexmr|supportxmr|moneroocean|nanopool|2miners|f2pool|hashvault|herominers|unmineable|nicehash)\.(?:com|org|net|stream|pro))\b/gi;
+/** A known pool domain, or a `stratum+…://` URL. */
+const POOL_DOMAIN = '(?:minexmr|supportxmr|moneroocean|nanopool|2miners|f2pool|hashvault|herominers|unmineable|nicehash)\\.(?:com|org|net|stream|pro)';
+const MINER_POOL = new RegExp(`stratum\\+(?:tcp|ssl|tls)://|\\b${POOL_DOMAIN}\\b`, 'i');
+/** Mining-pool hosts on a line: a `stratum+…://` host (after any `user:pass@`) or a known pool domain with its subdomains. */
+const MINER_HOST = new RegExp(
+  `stratum\\+(?:tcp|ssl|tls)://(?:[^@/\\s]{0,128}@)?([A-Za-z0-9.-]{1,253})|\\b((?:[A-Za-z0-9-]{1,63}\\.){0,8}${POOL_DOMAIN})\\b`,
+  'gi',
+);
 
 function minerHosts(line: string): string[] {
   const out: string[] = [];
-  for (const match of line.matchAll(MINER_HOST)) if (out.length < 16) out.push(match[1] ?? match[2]);
+  for (const match of line.matchAll(MINER_HOST)) {
+    out.push(match[1] ?? match[2]);
+    if (out.length === 16) break;
+  }
   return out;
 }
 

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { unmarkControls } from './report.js';
 import type { Finding, Report, Severity } from './types.js';
 
 export const SARIF_VERSION = '2.1.0' as const;
@@ -68,7 +69,8 @@ function levelFor(severity: Severity): SarifLevel {
 }
 
 function stableUri(relativePath: string): string {
-  return relativePath
+  // Finding paths mark control and invisible characters; the URI names the real file.
+  return unmarkControls(relativePath)
     .split('/')
     .map((segment) => encodeURIComponent(segment))
     .join('/');

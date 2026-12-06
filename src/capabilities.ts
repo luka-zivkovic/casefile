@@ -367,8 +367,8 @@ export function lineNetworkFacts(line: string): CapabilityFact[] {
 }
 
 const DEV_SOCKET = /\/dev\/(?:tcp|udp)\/([A-Za-z0-9.-]{1,253})\//g;
-// Not after `==` (a pinned version such as `pkg==2.1.0.4`).
-const BARE_IPV4 = /(?<![\w.:/-]|==)(\d{1,3}(?:\.\d{1,3}){3})(?![\w.])/g;
+// Not a version: after a version operator (`==`, `>=`, `~=`, `^`, `@`, `<`, `>`) or a `version`/`ver` name.
+const BARE_IPV4 = /(?<![\w.:/@^<>~!-]|[=<>~!]=|\bv(?:er(?:sion)?)?["'\s:=]{0,3})(\d{1,3}(?:\.\d{1,3}){3})(?![\w.])/gi;
 
 /**
  * Network facts for a line of a unit that a threat signal matched: literal
@@ -393,8 +393,9 @@ export function threatNetworkFacts(line: string, options: { serviceHosts?: reado
   }
   for (const service of options.serviceHosts ?? []) {
     if (service === undefined || service.includes('://')) continue;
-    const host = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.){1,8}[A-Za-z]{2,63}$/.exec(service.trim());
-    if (host) add(host[0], 'unknown');
+    const name = service.trim();
+    if (IPV4.test(name) && name.split('.').every((octet) => Number(octet) <= 255)) add(name, 'unknown');
+    else if (/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.){1,8}[A-Za-z]{2,63}$/.test(name)) add(name, 'unknown');
   }
   return facts.length === 0 ? [UNKNOWN_NETWORK] : facts;
 }
@@ -452,9 +453,12 @@ function matchesEveryName(matcher: string): boolean {
     return true;
   }
   const n = matcher.length;
-  // For each index, the next `>` at or after it (-1 for none): group names end there.
+  // For each index, the next `>` at or after it (-1 for none): group names end there. Without a
+  // named group, `\k` is a plain `k` (JavaScript without the `u` flag), so no `\k<…>` spans to it.
   const nextGt = new Int32Array(n + 1).fill(-1);
-  for (let i = n - 1; i >= 0; i--) nextGt[i] = matcher[i] === '>' ? i : nextGt[i + 1];
+  if (/\(\?<(?![=!])/.test(matcher)) {
+    for (let i = n - 1; i >= 0; i--) nextGt[i] = matcher[i] === '>' ? i : nextGt[i + 1];
+  }
   // For a `(` or `[`, the index of its closing bracket.
   const close = new Int32Array(n);
   const open: number[] = [];
@@ -528,6 +532,12 @@ function escapeLength(matcher: string, i: number, nextGt: Int32Array): number {
   if (next === 'x' && /^[0-9A-Fa-f]{2}$/.test(matcher.slice(i + 2, i + 4))) return 4;
   if (next === 'u' && /^[0-9A-Fa-f]{4}$/.test(matcher.slice(i + 2, i + 6))) return 6;
   if (next === 'c' && /^[A-Za-z]$/.test(matcher[i + 2] ?? '')) return 3;
+  if (next === '0') {
+    // A legacy octal escape: `\0` and up to two more octal digits (`\011` is a tab).
+    let j = i + 2;
+    while (j < matcher.length && j < i + 4 && matcher[j] >= '0' && matcher[j] <= '7') j++;
+    return j - i;
+  }
   if (next >= '1' && next <= '9') {
     let j = i + 2;
     while (j < matcher.length && j < i + 12 && matcher[j] >= '0' && matcher[j] <= '9') j++;
