@@ -411,7 +411,16 @@ export function parseYamlSubset(text: string): unknown {
  */
 const OPAQUE_LINE = /^(?:\?(?:\s|$)|[{[!%]|[&*]\S|<<\s*:)/;
 
-export function frontmatterValue(text: string, key: string): { value: unknown; line: number } | { unreadable: true; line: number } | undefined {
+/** Whether the text opens with a frontmatter block (`---` lines, with any YAML line breaks, a lone CR included). */
+export function hasFrontmatter(text: string): boolean {
+  const lines = text.split(LINE_BREAK);
+  return lines.length > 1 && lines[0].trim() === '---' && lines.slice(1).some((line) => line.trim() === '---');
+}
+
+export function frontmatterValue(
+  text: string,
+  key: string,
+): { value: unknown; line: number; isNull: boolean } | { unreadable: true; line: number } | undefined {
   const lines = text.split(LINE_BREAK);
   if (lines.length === 0 || lines[0].trim() !== '---') return undefined;
   let end = -1;
@@ -475,5 +484,10 @@ export function frontmatterValue(text: string, key: string): { value: unknown; l
   while (stop < end && (!content(stop) || lines[stop].length - lines[stop].trimStart().length > top || /^-(?:\s|$)/.test(lines[stop].trimStart()))) stop++;
   const parsed = parseYamlSubset(lines.slice(start, stop).join('\n'));
   if (parsed === undefined || typeof parsed !== 'object' || parsed === null || Array.isArray(parsed) || !(key in parsed)) return { unreadable: true, line: start + 1 };
-  return { value: (parsed as Record<string, unknown>)[key], line: start + 1 };
+  // This reader keeps a plain `null` or `~` as text; `isNull` says whether YAML reads the value as null:
+  // nothing after the key, or one plain null word, on the key's line or below it, with comments cut.
+  const written = [keyOf(stripComment(lines[start]).trim())?.[1] ?? '', ...lines.slice(start + 1, stop).map((l) => stripComment(l).trim())]
+    .filter((part) => part !== '')
+    .join(' ');
+  return { value: (parsed as Record<string, unknown>)[key], line: start + 1, isNull: written === '' || /^(?:null|Null|NULL|~)$/.test(written) };
 }

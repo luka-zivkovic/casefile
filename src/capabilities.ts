@@ -362,18 +362,44 @@ export function literalUrls(line: string): string[] {
 
 /** Network facts for one line of code: one per literal URL, or `unknown` when it has none. */
 export function lineNetworkFacts(line: string): CapabilityFact[] {
-  const urls = literalUrls(line);
-  return urls.length === 0 ? [UNKNOWN_NETWORK] : urls.map(networkFact);
+  const facts = literalUrls(line).map(networkFact);
+  // A host written with no scheme (`curl 203.0.113.9:8080/x`) is still a host when it is an address.
+  const hosts = new Set(facts.map((fact) => fact.subject));
+  for (const address of bareIpv4s(line)) {
+    if (hosts.has(address) || hosts.size >= 16) continue;
+    hosts.add(address);
+    facts.push(addressFact(address));
+  }
+  return facts.length === 0 ? [UNKNOWN_NETWORK] : facts;
 }
 
 const DEV_SOCKET = /\/dev\/(?:tcp|udp)\/([A-Za-z0-9.-]{1,253})\//g;
-// Not a version: after a version operator (`==`, `>=`, `~=`, `^`, `@`, `<`, `>`) or a `version`/`ver` name.
-const BARE_IPV4 = /(?<![\w.:/@^<>~!-]|[=<>~!]=|\bv(?:er(?:sion)?)?["'\s:=]{0,3})(\d{1,3}(?:\.\d{1,3}){3})(?![\w.])/gi;
+// Not a version: after a version operator (`==`, `>=`, `~=`, `^`, `~`), a `v` (`v1.2.3.4`), or a name
+// that ends in `version` (`VERSION=`, `__version__ = "`, `"version": "`). An address after `@`
+// (`root@…`), `>`, or a flag (`-v `) is a host. A range with a prefix length (`10.0.0.0/8`) is not one.
+const BARE_IPV4 = /(?<![\w.:/^~!-]|[=<>~!]=|version[_"'\s:=]{0,6})(\d{1,3}(?:\.\d{1,3}){3})(?![\w.]|\/\d{1,2}(?!\d))/gi;
+/** A JavaScript package manager, whose `name@1.2.3.4` is a version, not a user at a host. */
+const PACKAGE_MANAGER = /\b(?:npm|npx|pnpm|yarn|bunx?)\b/;
+
+/** The bare IPv4 addresses on a line that are not versions, every octet at most 255. */
+function bareIpv4s(line: string): string[] {
+  const out: string[] = [];
+  const packages = PACKAGE_MANAGER.test(line);
+  for (const match of line.matchAll(BARE_IPV4)) {
+    if (packages && line[match.index - 1] === '@') continue;
+    if (match[1].split('.').every((octet) => Number(octet) <= 255)) out.push(match[1]);
+  }
+  return out;
+}
+
+function addressFact(address: string): CapabilityFact {
+  return { kind: 'network', subject: address, attributes: { transport: LOOPBACK.test(address) ? 'local' : 'unknown', address: 'ip' } };
+}
 
 /**
  * Network facts for a line of a unit that a threat signal matched: literal
- * URLs, a `/dev/tcp/<host>/` socket, and a bare IPv4 address (not a version
- * after `==`). `serviceHosts` are hosts the signal itself named, such as a
+ * URLs, a `/dev/tcp/<host>/` socket, and a bare IPv4 address (not a
+ * version). `serviceHosts` are hosts the signal itself named, such as a
  * capture, tunnel, or mining-pool service. A line that names no host gives
  * `unknown`.
  */
@@ -388,9 +414,7 @@ export function threatNetworkFacts(line: string, options: { serviceHosts?: reado
     facts.push({ kind: 'network', subject: name, attributes: { transport: LOOPBACK.test(name) ? 'local' : transport, address } });
   };
   for (const match of line.matchAll(DEV_SOCKET)) add(match[1], 'plaintext');
-  for (const match of line.matchAll(BARE_IPV4)) {
-    if (match[1].split('.').every((octet) => Number(octet) <= 255)) add(match[1], 'unknown');
-  }
+  for (const address of bareIpv4s(line)) add(address, 'unknown');
   for (const service of options.serviceHosts ?? []) {
     if (service === undefined || service.includes('://')) continue;
     const name = service.trim();
@@ -456,7 +480,7 @@ function matchesEveryName(matcher: string): boolean {
   // For each index, the next `>` at or after it (-1 for none): group names end there. Without a
   // named group, `\k` is a plain `k` (JavaScript without the `u` flag), so no `\k<…>` spans to it.
   const nextGt = new Int32Array(n + 1).fill(-1);
-  if (/\(\?<(?![=!])/.test(matcher)) {
+  if (hasNamedGroup(matcher)) {
     for (let i = n - 1; i >= 0; i--) nextGt[i] = matcher[i] === '>' ? i : nextGt[i + 1];
   }
   // For a `(` or `[`, the index of its closing bracket.
@@ -515,6 +539,28 @@ function matchesEveryName(matcher: string): boolean {
         continue;
       }
       if (!needsLiteral(matcher, a, b, close, nextGt)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether the pattern opens a named group: a `(?<` that is not a lookbehind,
+ * outside a character class and not escaped (`\(?<` and `[(?<]` are text).
+ */
+function hasNamedGroup(matcher: string): boolean {
+  const n = matcher.length;
+  for (let i = 0; i < n; i++) {
+    const ch = matcher[i];
+    if (ch === '\\') i++;
+    else if (ch === '[') {
+      // As in matchesEveryName: the first `]` after the class's start closes it.
+      let j = i + 1;
+      if (matcher[j] === '^') j++;
+      while (j < n && matcher[j] !== ']') j += matcher[j] === '\\' ? 2 : 1;
+      i = j;
+    } else if (ch === '(' && matcher[i + 1] === '?' && matcher[i + 2] === '<' && matcher[i + 3] !== '=' && matcher[i + 3] !== '!') {
+      return true;
     }
   }
   return false;

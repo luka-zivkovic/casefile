@@ -47,15 +47,25 @@ All notable changes to Casefile are recorded here.
   parser (a quoted key with escapes, a comment, a continued value); a grant
   in YAML Casefile does not read is `scan/manifest-unparseable`, not an
   inherited grant, and a list with items that are not names keeps every
-  item. A null or empty grant (`tools:`, `tools: ~`, `tools: null`) reads as
-  absent, so an agent with one inherits every tool.
+  name in it, nested lists included. A null or empty grant (`tools:`,
+  `tools: ~`, `tools: null`, also on the line below the key, not in a
+  comment) reads as absent, so an agent with one inherits every tool; so
+  does an agent with lone CR line endings and no grant.
 - Hooks record their matcher text (`pattern`, reported as changed), and a
   matcher on an event that ignores matchers reads as `all`. `\k` without a
-  named group and legacy octal escapes such as `\011` are read as
-  JavaScript reads them. Hosts on any code line of a unit with a
-  host-contacting signal, including bare IPv4 addresses (not version
-  numbers) and mining-pool hosts (after credentials, with subdomains, or as
-  an address), are `network` entries.
+  named group (a `(?<` in a class or after `\(` is not one) and legacy
+  octal escapes such as `\011` are read as JavaScript reads them. Hosts on
+  any code line of a unit with a host-contacting signal, including bare
+  IPv4 addresses (after a user, a flag, or a tag; not version numbers or
+  ranges) and mining-pool hosts (after credentials, with subdomains, or as
+  an address), are `network` entries, and so is a bare address on a
+  download or network-call line.
+- A download that reads as text (no exec call nearby) no longer takes the
+  place of a later download in the same file that runs: that one is
+  reported at its own severity. Every download string on such a line is
+  read as text, and quoted strings are read left to right.
+- Capture and tunnel host patterns bound their labels as DNS does, so a
+  long run of `a-a-a-…` no longer takes seconds per line.
 - New `capability/agent-inherits-tools` (info): an agent with no `tools`
   field gets every tool of the session, MCP tools included.
 

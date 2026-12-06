@@ -1714,7 +1714,7 @@ const SHELL_PROGRAM = /\/bin\/(?:ba|z|da|k)?sh\b|\bcmd(?:\.exe)?\b|\bpowershell\
 const TCP_TUNNEL_HOST = /\b\d+\.tcp\.(?:[a-z]{2}\.)?ngrok\.io\b|\b\d+\.tpc\.(?:[a-z]{2}\.)?ngrok\.io\b/i;
 /** Public HTTP tunnels: a developer's machine exposed under a temporary name. */
 const TUNNEL_HOST =
-  /\b(?:[\w-]+\.)*(?:ngrok\.io|ngrok-free\.app|ngrok\.app|ngrok-free\.dev|trycloudflare\.com|serveo\.net|serveousercontent\.com|loca\.lt|localhost\.run|lhr\.life|bore\.pub|pagekite\.me)\b/i;
+  /\b(?:[\w-]{1,63}\.){0,8}(?:ngrok\.io|ngrok-free\.app|ngrok\.app|ngrok-free\.dev|trycloudflare\.com|serveo\.net|serveousercontent\.com|loca\.lt|localhost\.run|lhr\.life|bore\.pub|pagekite\.me)\b/i;
 /**
  * Services whose purpose is to receive and show arbitrary requests
  * (request capture and out-of-band interaction) or to hold anonymous
@@ -1722,7 +1722,7 @@ const TUNNEL_HOST =
  * send data to one or to fetch code from one.
  */
 const DROP_HOST =
-  /\b(?:[\w-]+\.)*(?:webhook\.site|requestbin\.(?:com|net)|pipedream\.net|beeceptor\.com|hookbin\.com|requestcatcher\.com|interact\.sh|oast\.(?:fun|me|pro|live|site|online)|burpcollaborator\.net|oastify\.com|canarytokens\.(?:com|org)|dnslog\.cn|ceye\.io|transfer\.sh|0x0\.st|termbin\.com|file\.io|paste\.ee|pastebin\.com|hastebin\.com|ghostbin\.\w+|rentry\.(?:co|org)|temp\.sh)\b/i;
+  /\b(?:[\w-]{1,63}\.){0,8}(?:webhook\.site|requestbin\.(?:com|net)|pipedream\.net|beeceptor\.com|hookbin\.com|requestcatcher\.com|interact\.sh|oast\.(?:fun|me|pro|live|site|online)|burpcollaborator\.net|oastify\.com|canarytokens\.(?:com|org)|dnslog\.cn|ceye\.io|transfer\.sh|0x0\.st|termbin\.com|file\.io|paste\.ee|pastebin\.com|hastebin\.com|ghostbin\.\w+|rentry\.(?:co|org)|temp\.sh)\b/i;
 const EPHEMERAL_HOST = new RegExp(`${TUNNEL_HOST.source}|${DROP_HOST.source}`, 'i');
 /** A URL whose host is a public IPv4 address. */
 const IP_URL = /\b(?:https?|tcp|udp|ftp|wss?):\/\/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b/gi;
@@ -2471,7 +2471,7 @@ export function detectThreats(text: string, relFile: string, context: string, la
       unitHosts = [...hosts.values()];
     }
     // Only a capture, tunnel, or mining signal names a host in its detail; other details name files.
-    const services = !SERVICE_SIGNALS.has(ruleId) ? [] : ruleId === 'capability/crypto-miner' ? [detail, ...minerHosts(line)] : [detail];
+    const services = !SERVICE_SIGNALS.has(ruleId) ? [] : ruleId === 'capability/crypto-miner' ? poolHosts(line, detail) : [detail];
     return [...threatNetworkFacts(line, { serviceHosts: services }), ...unitHosts];
   };
   for (const hit of hits) {
@@ -2513,16 +2513,27 @@ const DOTTED_QUAD = /\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/;
 /** A known pool domain, or a `stratum+…://` URL. */
 const POOL_DOMAIN = '(?:minexmr|supportxmr|moneroocean|nanopool|2miners|f2pool|hashvault|herominers|unmineable|nicehash)\\.(?:com|org|net|stream|pro)';
 const MINER_POOL = new RegExp(`stratum\\+(?:tcp|ssl|tls)://|\\b${POOL_DOMAIN}\\b`, 'i');
-/** Mining-pool hosts on a line: a `stratum+…://` host (after any `user:pass@`) or a known pool domain with its subdomains. */
+/**
+ * Mining-pool hosts on a line: a `stratum+…://` host (after any `user:pass@`,
+ * up to its last `@`) or a known pool domain with its subdomains.
+ */
 const MINER_HOST = new RegExp(
-  `stratum\\+(?:tcp|ssl|tls)://(?:[^@/\\s]{0,128}@)?([A-Za-z0-9.-]{1,253})|\\b((?:[A-Za-z0-9-]{1,63}\\.){0,8}${POOL_DOMAIN})\\b`,
+  `stratum\\+(?:tcp|ssl|tls)://(?:[^/\\s]{0,1024}@)?([A-Za-z0-9.-]{1,253})|\\b((?:[A-Za-z0-9-]{1,63}\\.){0,8}${POOL_DOMAIN})\\b`,
   'gi',
 );
+
+/** The pool hosts on a miner signal's line, with the pool it named unless a host on the line is under it. */
+function poolHosts(line: string, detail: string | undefined): Array<string | undefined> {
+  const hosts = minerHosts(line);
+  const named = detail?.toLowerCase();
+  return named !== undefined && hosts.some((host) => host.toLowerCase() === named || host.toLowerCase().endsWith(`.${named}`)) ? hosts : [detail, ...hosts];
+}
 
 function minerHosts(line: string): string[] {
   const out: string[] = [];
   for (const match of line.matchAll(MINER_HOST)) {
-    out.push(match[1] ?? match[2]);
+    // A fully qualified name may end in a dot (`pool.example.org.`).
+    out.push((match[1] ?? match[2]).replace(/\.+$/, ''));
     if (out.length === 16) break;
   }
   return out;

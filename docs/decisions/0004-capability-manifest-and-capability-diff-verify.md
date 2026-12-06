@@ -379,6 +379,37 @@ tool named `null`. ASSUMPTION: Claude Code reads a null grant as it reads an
 omitted field. A finding message keeps one emoji presentation selector
 (U+FE0F) after a visible character.
 
+A fifth independent review reproduced nine more defects, three of them
+regressions of the fourth round's fixes, fixed in the commit that follows
+it. Casefile now:
+
+- reads a YAML null from the grant's own value (on the key's line or
+  below it, with comments cut) instead of matching the line, so
+  `allowed-tools: Bash  # default: null` keeps its grant and `tools:`
+  followed by `  null` reads as absent;
+- finds a named group only outside character classes and escapes, so
+  `B\k<|.*|\(?<>` reads as `all`;
+- lists an address after a user (`root@…`, `x:y@…`), a flag (`-v`), or a
+  tag (`>…<`), and leaves out a version after a name that ends in
+  `version` (`NODE_VERSION=`, `__version__ = "`) or after `@` on a line
+  that runs a JavaScript package manager, and a range (`10.0.0.0/8`); a
+  download or network-call line lists its bare address too
+  (`curl 203.0.113.9:8080/x`);
+- reads a line's quoted strings in one pass, left to right, and blanks
+  every download that reads as text on the line, not only the first;
+- keeps the names in a nested list item when only the subset reader reads
+  the grant, and reads an agent with lone CR line endings and no grant as
+  inheriting every tool;
+- lists a pool host after credentials longer than 128 characters or
+  holding `@`, or written with a trailing dot, and no parent pool beside a
+  pool host under it.
+
+Two older defects it found are fixed as well: a download that read as text
+no longer takes the place of a later download in the same file that runs
+(that one is reported at its own severity), and the capture and tunnel host
+patterns bound their labels, so a long run of `a-a-a-…` no longer costs
+time quadratic in the line's length.
+
 Known limits that remain:
 
 - Subjects name files, so a rename reads as one entry removed and another
@@ -399,13 +430,15 @@ Known limits that remain:
   plugin command writes `allowed-tools` this way) is reported as not read
   rather than read; reading it needs the YAML subset reader to follow
   multi-line flow collections.
-- An agent whose frontmatter uses lone CR line endings is not reported as
-  inheriting tools when it declares none.
 - A hook matcher that is an enumerated alternation of every letter, and
   environment variables in a server's configuration (`NODE_OPTIONS`,
   `LD_PRELOAD`), are not read.
 - An address-shaped number with no version marker before it (`build
-  10.0.1.5`, an OID) is read as an address.
+  10.0.1.5`, an OID) is read as an address, and so is one after `@` on a
+  line that does not run a JavaScript package manager (`pip install
+  pkg@1.2.3.4` is rare, but it would read as a host).
+- Addresses and hosts written in prose that a network-call line holds (one
+  official plugin's security guidance names `127.0.0.1`) are listed.
 - Lock validation checks form, not facts: evidence is not cross-checked
   against the locked findings, so a hand-edited lock with a recomputed
   digest can carry evidence that no finding supports.

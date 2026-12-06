@@ -26,7 +26,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { directPath, isWithin, MARKETPLACE_MANIFEST } from '../discover.js';
 import { parseFrontmatter } from '../frontmatter.js';
-import { frontmatterValue } from '../yaml-subset.js';
+import { frontmatterValue, hasFrontmatter } from '../yaml-subset.js';
 import type { Finding, MarketplaceEntryRef } from '../types.js';
 import { isBinaryFile, VENDORED_DIRS, type WalkEntry } from '../walk.js';
 import { declaredTools, isBroadToolGrant, scanText, unreadableToolsFinding } from './capability.js';
@@ -962,8 +962,9 @@ class SurfaceScan {
     if (declared.unreadable !== undefined) this.findings.push(unreadableToolsFinding(kind, key, rel, declared.unreadable));
     const tools = declared.tools;
     if (!tools) {
-      // An agent whose frontmatter neither parser reads is not reported as inheriting tools.
-      if (kind === 'agent' && frontmatter !== undefined && !declared.present) {
+      // An agent with no frontmatter block is not reported as inheriting tools; one whose block only
+      // the subset reader reads (lone CR line endings) is.
+      if (kind === 'agent' && (frontmatter !== undefined || hasFrontmatter(text)) && !declared.present) {
         // Claude Code gives an agent with no `tools` field every tool of the session, MCP tools included.
         this.findings.push(
           withCapability(

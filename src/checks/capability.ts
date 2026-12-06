@@ -199,25 +199,71 @@ function lineFacts(ruleId: string, line: string, relFile: string): CapabilityFac
   return [];
 }
 
+/** The quoted strings of a line: for each position, the start of the string around it (-1 outside one). */
+interface QuotedStrings {
+  around: Int32Array;
+  /** For each string's opening quote, the index after its closing quote. */
+  endOf: Map<number, number>;
+}
+
+/**
+ * Read a line's quoted strings in one pass, left to right: a `"`, `'`, or
+ * backtick opens a string only outside another, a backslash inside a string
+ * escapes the next character, and a string with no closing quote runs to the
+ * end of the line. So an apostrophe inside a backtick string, or a quote
+ * after an escaped backslash, does not move where the strings are.
+ */
+function quotedStrings(line: string): QuotedStrings {
+  const around = new Int32Array(line.length).fill(-1);
+  const endOf = new Map<number, number>();
+  let open = -1;
+  for (let k = 0; k < line.length; k++) {
+    const ch = line[k];
+    if (open === -1) {
+      if (ch === '"' || ch === "'" || ch === '`') {
+        open = k;
+        around[k] = k;
+      }
+      continue;
+    }
+    around[k] = open;
+    if (ch === '\\') {
+      if (k + 1 < line.length) around[k + 1] = open;
+      k++;
+    } else if (ch === line[open]) {
+      endOf.set(open, k + 1);
+      open = -1;
+    }
+  }
+  if (open !== -1) endOf.set(open, line.length);
+  return { around, endOf };
+}
+
+/** At most this many download matches on one line are read as separate spans; the rest of the line is one more. */
+const MAX_TEXT_SPANS = 64;
+
+/** Every span on the line where `rule` matches, for a line whose downloads read as text. */
+function downloadSpans(rule: LineRule, line: string, strings: QuotedStrings): Array<[number, number]> {
+  if (rule.pattern === undefined) return [[0, line.length]];
+  const spans: Array<[number, number]> = [];
+  const flags = rule.pattern.flags.includes('g') ? rule.pattern.flags : `${rule.pattern.flags}g`;
+  for (const match of line.matchAll(new RegExp(rule.pattern.source, flags))) {
+    if (spans.length === MAX_TEXT_SPANS) {
+      spans.push([match.index, line.length]);
+      break;
+    }
+    spans.push(textSpan(line, strings, match.index, match.index + match[0].length));
+  }
+  return spans;
+}
+
 /**
  * The text a download that reads as text occupies: the quoted string it sits
  * in, or, outside quotes, the match up to the end of the first URL after it.
  */
-function textSpan(line: string, start: number, end: number): [number, number] {
-  for (const quote of ['"', "'", '`']) {
-    let count = 0;
-    let open = -1;
-    for (let k = 0; k < start; k++) {
-      if (line[k] === quote && line[k - 1] !== '\\') {
-        count++;
-        open = k;
-      }
-    }
-    if (count % 2 === 0) continue;
-    let close = start;
-    while (close < line.length && !(line[close] === quote && line[close - 1] !== '\\')) close++;
-    return [open, Math.min(line.length, close + 1)];
-  }
+function textSpan(line: string, strings: QuotedStrings, start: number, end: number): [number, number] {
+  const open = strings.around[start];
+  if (open !== -1) return [open, strings.endOf.get(open) ?? line.length];
   // The download's own URL sits inside the match (`curl URL | sh`) or just after it (`bash <(curl -s URL)`).
   const scheme = line.indexOf('://', start);
   if (scheme === -1 || scheme > end + 200) return [start, end];
@@ -251,9 +297,9 @@ export function scanText(
   line?: number,
 ): Finding[] {
   const findings: Finding[] = [];
-  const seen = new Set<string>(); // one finding per (rule, file)
-  // The finding each rule reported in this text, and whether it reads as behavior
-  // (not text): later lines that match the same rule add their facts to it.
+  // The finding each rule reported in this text, one per rule, or null when that match read
+  // as text: later lines that match the same rule add their facts to it, and a later match
+  // that is not text still gets a finding of its own.
   const reported = new Map<string, Finding | null>();
   const { lines, truncatedLines } = splitLinesCapped(text);
   if (truncatedLines.length > 0) findings.push(truncationFinding(relFile, truncatedLines));
@@ -267,6 +313,7 @@ export function scanText(
     // Downloads on this line that read as text: their spans add no host to the line's plain network call.
     let textHere = false;
     const textSpans: Array<[number, number]> = [];
+    let strings: QuotedStrings | undefined;
     for (const rule of LINE_RULES) {
       if (rule.ruleId === 'capability/network-call' && networkSubsumedHere) continue;
       // On a line whose download reads as text, the plain network call is looked for outside that text.
@@ -279,11 +326,11 @@ export function scanText(
         !lines.slice(Math.max(0, i - EXEC_WINDOW_BEFORE), i + EXEC_WINDOW_AFTER + 1).some((l) => EXEC_SINK.test(l));
       if (textOnly) {
         textHere = true;
-        const m = rule.pattern?.exec(current);
-        textSpans.push(m ? textSpan(current, m.index, m.index + m[0].length) : [0, current.length]);
+        strings ??= quotedStrings(current);
+        textSpans.push(...downloadSpans(rule, current, strings));
       }
-      if (!seen.has(rule.ruleId)) {
-        seen.add(rule.ruleId);
+      const earlier = reported.get(rule.ruleId);
+      if (earlier === undefined || (earlier === null && !textOnly)) {
         // Only the line that reports the download hides the plain network-call finding; a download
         // that reads as text hides only the call in its own text (looked for outside it above).
         if (SHELL_DOWNLOAD_RULES.has(rule.ruleId) && !textOnly) networkSubsumedHere = true;
@@ -402,9 +449,6 @@ function sameToolNames(a: string, b: string): boolean {
   return toolNames(a).join('\n') === toolNames(b).join('\n');
 }
 
-/** A declaration line whose value is a plain (unquoted) YAML null. */
-const PLAIN_NULL = /:[ \t]+(?:null|Null|NULL|~)[ \t]*(?:#.*)?$/;
-
 /**
  * The tool grant under `key`, read both with the tolerant parser
  * (`frontmatter`, or `undefined` when it could not read the frontmatter) and
@@ -424,17 +468,14 @@ export function declaredTools(text: string, frontmatter: Record<string, string> 
   const value = declared.value;
   // ASSUMPTION: a null or empty grant (`tools:`, `tools: ~`, `tools: null`, `tools: ""`) reads as one that
   // is not there, as an omitted field does (an agent then inherits every tool), not as a tool named `null`.
-  // The subset reader keeps a plain `null` or `~` as text, so its own line says whether it was quoted.
-  const plainNull = typeof value === 'string' && PLAIN_NULL.test(text.split(/\r\n|\r|\n/, declared.line)[declared.line - 1] ?? '');
-  if (value === null || plainNull || (typeof value === 'string' && value.trim() === '')) return { present: false };
+  if (value === null || declared.isNull || (typeof value === 'string' && value.trim() === '')) return { present: false };
   let yaml: string | undefined;
   let odd = false;
   if (typeof value === 'string') yaml = value;
   else if (typeof value === 'number' || typeof value === 'boolean') yaml = String(value);
   else if (Array.isArray(value)) {
-    const names = value.filter((item): item is string => typeof item === 'string');
-    odd = names.length !== value.length;
-    yaml = names.join(', ');
+    odd = value.some((item) => typeof item !== 'string');
+    yaml = value.flatMap(itemNames).join(', ');
   } else if (value !== null) odd = true;
   // A list with items that are not strings is reported; its tolerant reading, which keeps those
   // items' text (`- [Bash]`), is kept when there is one, so no tool drops out of the grant.
@@ -444,6 +485,13 @@ export function declaredTools(text: string, frontmatter: Record<string, string> 
   if (tools !== undefined && tools.trim() !== '') out.tools = tools;
   if (odd) out.unreadable = declared.line;
   return out;
+}
+
+/** The names in a grant list item: a name, or the names in a nested list (`- [Bash]`); a mapping or number holds none. */
+function itemNames(item: unknown): string[] {
+  if (typeof item === 'string') return [item];
+  if (Array.isArray(item)) return item.flatMap(itemNames);
+  return [];
 }
 
 /** The finding for a tool grant written in YAML that Casefile does not read. */
