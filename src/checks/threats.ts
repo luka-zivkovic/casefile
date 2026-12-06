@@ -2515,11 +2515,15 @@ const POOL_DOMAIN = '(?:minexmr|supportxmr|moneroocean|nanopool|2miners|f2pool|h
 const MINER_POOL = new RegExp(`stratum\\+(?:tcp|ssl|tls)://|\\b${POOL_DOMAIN}\\b`, 'i');
 const STRATUM_URL = /stratum\+(?:tcp|ssl|tls):\/\//gi;
 const POOL_NAME = new RegExp(`\\b((?:[A-Za-z0-9-]{1,63}\\.){0,8}${POOL_DOMAIN})\\b`, 'gi');
-/** A dotted name or address, an optional port, and then the end of the address. */
-const POOL_ADDRESS = /([A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,8})\.?(?::\d{1,5})?(?=$|[\s/"'`,?#;)\]}&|<>])/y;
-/** Per line: stratum URLs read, and `@` signs tried in one URL's credentials. */
-const MAX_STRATUM_URLS = 16;
+/**
+ * A dotted name or address, ending where a host name cannot go on: a port, a
+ * quote, a placeholder (`:$PORT`, `:{port}`, `:" + port`), or the line's end.
+ */
+const POOL_ADDRESS = /([A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,15})\.?(?![A-Za-z0-9.-])/y;
+/** Per stratum URL: `@` signs tried, and how far they are looked for. */
 const MAX_CREDENTIAL_ATS = 16;
+const CREDENTIAL_WINDOW = 1024;
+const MAX_POOL_HOSTS = 16;
 
 /** The pool hosts on a miner signal's line, with the pool it named unless a host on the line is under it. */
 function poolHosts(line: string, detail: string | undefined): Array<string | undefined> {
@@ -2529,34 +2533,36 @@ function poolHosts(line: string, detail: string | undefined): Array<string | und
 }
 
 /**
- * Mining-pool hosts on a line. A `stratum+…://` URL names its pool right
- * after `://` (`pool.example.org:3333,`), or after credentials: then the pool
- * is the first `@` followed by a dotted name or address and the end of the
- * address, so a password may hold `@`, `,`, `#`, `?`, or a quote, and a
- * password or rig id written later on the line is not read as the pool. A
- * known pool domain, with its subdomains, is a pool host anywhere.
+ * Mining-pool hosts on a line, read wide so that no pool is lost: for each
+ * `stratum+…://` URL, the dotted name right after `://` (the pool, or a user
+ * name such as `wallet.rig` in `wallet.rig:x@pool…`), and the dotted name
+ * after each `@` up to the next space or the next stratum URL (the pool after
+ * credentials, or a password such as `rig@mail.example.com`). A known pool
+ * domain, with its subdomains, is a pool host anywhere. A user name or
+ * password can so be listed as a host; a pool is not dropped.
  */
 function minerHosts(line: string): string[] {
   const out: string[] = [];
   const add = (host: string) => {
     // A fully qualified name may end in a dot (`pool.example.org.`).
     const name = host.replace(/\.+$/, '');
-    if (out.length < 16 && !out.includes(name)) out.push(name);
+    if (out.length < MAX_POOL_HOSTS && !out.includes(name)) out.push(name);
   };
-  let urls = 0;
-  for (const match of line.matchAll(STRATUM_URL)) {
-    if (++urls > MAX_STRATUM_URLS) break;
-    const start = match.index + match[0].length;
+  const urls = [...line.matchAll(STRATUM_URL)];
+  for (let u = 0; u < urls.length && out.length < MAX_POOL_HOSTS; u++) {
+    const start = urls[u].index + urls[u][0].length;
+    const stop = Math.min(line.length, start + CREDENTIAL_WINDOW, u + 1 < urls.length ? urls[u + 1].index : line.length);
     POOL_ADDRESS.lastIndex = start;
-    let found = POOL_ADDRESS.exec(line);
+    const direct = POOL_ADDRESS.exec(line);
+    if (direct !== null) add(direct[1]);
     let ats = 0;
-    for (let k = start; found === null && k < Math.min(line.length, start + 1024) && !/\s/.test(line[k]); k++) {
+    for (let k = start; k < stop && !/\s/.test(line[k]); k++) {
       if (line[k] !== '@') continue;
       if (++ats > MAX_CREDENTIAL_ATS) break;
       POOL_ADDRESS.lastIndex = k + 1;
-      found = POOL_ADDRESS.exec(line);
+      const found = POOL_ADDRESS.exec(line);
+      if (found !== null) add(found[1]);
     }
-    if (found !== null) add(found[1]);
   }
   for (const match of line.matchAll(POOL_NAME)) add(match[1]);
   return out;

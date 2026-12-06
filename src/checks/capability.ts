@@ -147,12 +147,13 @@ const SLASH_COMMENT_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts']);
 
 /**
  * A call that can execute a shell command from JavaScript, TypeScript,
- * Python, Ruby, or Perl source: a process call, Ruby `%x(...)`, or Perl
+ * Python, Ruby, or Perl source: a process call (with or without parentheses,
+ * as Ruby and Perl write `system "…"`), Ruby `%x(...)`, or Perl
  * `qx(...)`. Without one on the line or the lines around it, shell download
  * syntax in such a file is text (a test string, a message, documentation).
  */
 const EXEC_SINK =
-  /\b(eval|exec\w*|spawn\w*|system|popen|Popen|check_output|check_call|call|run|shell_exec|passthru)\s*\(|child_process|subprocess|os\.system|shell\s*=\s*True|\bqx\s*[({[\/|!'"]|%x[({[]|\bIO\.popen\b|\bOpen3\b/;
+  /\b(eval|exec\w*|spawn\w*|system|popen|Popen|check_output|check_call|call|run|shell_exec|passthru)\s*\(|\b(?:system|exec)\s+["'`]|child_process|subprocess|os\.system|shell\s*=\s*True|\bqx\s*[({[\/|!'"]|%x[({[]|\bIO\.popen\b|\bOpen3\b/;
 /** Ruby and Perl backticks run their contents as a shell command. */
 const BACKTICK_COMMAND = /`[^`]*\b(?:curl|wget)\b[^`]*`/;
 /** Lines before and after a match where the call that runs it may sit (a command built on one line, run on the next). */
@@ -253,17 +254,26 @@ function quotedStrings(line: string): QuotedStrings {
   return { around, endOf };
 }
 
-/** Where a download that reads as text sits on its line: its quoted strings, and where other network calls start. */
+/** Where a download that reads as text sits on its line: its quoted strings, and where network calls start. */
 interface TextLine {
   strings: QuotedStrings;
-  /** Sorted starts of network-call matches other than `curl` or `wget` (a download's own word). */
+  /** Sorted starts of every network-call match, `curl` and `wget` included. */
   calls: number[];
 }
 
 function textLine(line: string): TextLine {
   const calls: number[] = [];
-  for (const match of line.matchAll(NETWORK_CALL)) if (!/^(?:curl|wget)$/i.test(match[0])) calls.push(match.index);
+  for (const match of line.matchAll(NETWORK_CALL)) calls.push(match.index);
   return { strings: quotedStrings(line), calls };
+}
+
+/** The download's own word in a match: its last `curl` or `wget`, or the match start (`eval(fetch(…))`). */
+const DOWNLOAD_WORD = /\b(?:curl|wget)\b/gi;
+function downloadAnchor(line: string, start: number, end: number): number {
+  let anchor = start;
+  DOWNLOAD_WORD.lastIndex = start;
+  for (let m = DOWNLOAD_WORD.exec(line); m !== null && m.index < end; m = DOWNLOAD_WORD.exec(line)) anchor = m.index;
+  return anchor;
 }
 
 /** The first other network call at or after `from` and before `to`, or `to` (a binary search: `calls` is sorted). */
@@ -286,25 +296,29 @@ function downloadSpans(rule: LineRule, line: string, text: TextLine): Array<[num
 }
 
 /**
- * The text a download that reads as text occupies. Its own span is the match
- * and the arguments after it, up to a `;`, `|`, `&`, `)`, a quote, or 200
- * characters (`curl URL | sh -s -- --mirror URL2`, `bash <(curl -s URL)`),
- * and never reaches another network call. The quoted string around it is the
- * span instead when that string holds no other network call, so a quote read
- * wrongly can add a host from text, but cannot hide a call.
+ * The text a download that reads as text occupies. It starts at the
+ * download's own word (`curl` in `source x; eval "$(curl …)"`), not at an
+ * earlier `eval`, `source`, or `exec`, and runs over the match and the
+ * arguments after it, up to a `;`, `|`, `&`, `)`, a quote, or 200 characters
+ * (`curl URL | sh -s -- --mirror URL2`, `bash <(curl -s URL)`). The quoted
+ * string around that word is the span instead when that string holds no other
+ * network call. Either way it never reaches another network call (another
+ * `curl` or `wget` included), so a quote read wrongly can add a host from
+ * text, but cannot hide a call.
  */
 function textSpan(line: string, text: TextLine, start: number, end: number): [number, number] {
-  const open = text.strings.around[start];
+  const anchor = downloadAnchor(line, start, end);
+  const open = text.strings.around[anchor];
   if (open !== -1) {
     const close = text.strings.endOf.get(open) ?? line.length;
-    if (nextCall(text.calls, open, close) === close) return [open, close];
+    if (nextCall(text.calls, open, anchor) === anchor && nextCall(text.calls, anchor + 1, close) === close) return [open, close];
   }
-  let stop = nextCall(text.calls, start + 1, end);
+  let stop = nextCall(text.calls, anchor + 1, end);
   if (stop === end) {
     const limit = nextCall(text.calls, end, Math.min(line.length, end + 200));
     while (stop < limit && !/[;|&)"'`]/.test(line[stop])) stop++;
   }
-  return [start, stop];
+  return [anchor, stop];
 }
 
 /** The line with each span replaced by spaces, so what is left keeps its positions. Linear in the line and the spans. */

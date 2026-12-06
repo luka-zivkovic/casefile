@@ -57,16 +57,25 @@ All notable changes to Casefile are recorded here.
   octal escapes such as `\011` are read as JavaScript reads them. Hosts on
   any code line of a unit with a host-contacting signal, including bare
   IPv4 addresses (kept where the text around them is ambiguous: after a
-  user, a flag, a protocol or port, or any tag; not version numbers, IPv6
-  parts, or the start of a range) and mining-pool hosts (the first address
-  after any credentials, with subdomains, or as an address), are `network`
-  entries, and so is a bare address on a download or network-call line.
+  user, a flag, a protocol or port, a variable, or any tag; not version
+  numbers, IPv6 parts, or the start of a range) and mining-pool hosts (read
+  wide: the name after `stratum+…://` and after each `@` in its
+  credentials, with subdomains, or as an address), are `network` entries,
+  and so is a bare address on a download or network-call line.
 - A download that reads as text (no exec call nearby) no longer takes the
   place of a later download in the same file that runs: that one is
   reported at its own severity. Every download string on such a line is
   read as text, and quoted strings are read left to right; a quote that
   never closes, or one after a backslash, opens no string. A download's
-  text span never covers another network call on the line.
+  text span starts at its own `curl` or `wget` and never covers another
+  network call on the line, another `curl` or `wget` included.
+- Ruby and Perl `system "…"` and `exec "…"` without parentheses count as a
+  call that runs a download, so `system "curl … | sh"` is no longer read as
+  text.
+- Development harnesses, not published: `scripts/capability-edit-bench.mjs`
+  applies a catalog of edits to clean plugins and skills and scores what
+  `verify` reports; `scripts/capability-replay.mjs` replays marketplace
+  updates. Their results are development evidence under ADR-0001.
 - Capture and tunnel host patterns bound their labels as DNS does, so a
   long run of `a-a-a-…` no longer takes seconds per line.
 - New `capability/agent-inherits-tools` (info): an agent with no `tools`

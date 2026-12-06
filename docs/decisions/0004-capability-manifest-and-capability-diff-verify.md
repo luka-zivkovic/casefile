@@ -456,6 +456,32 @@ the readings now fail wide where the text is ambiguous:
 An empty grant list written on the line below the key gets the same entry
 with every line ending.
 
+An eighth independent review reproduced five more fail-narrow readings,
+fixed in the commit that follows it:
+
+- A pool was lost when its port was a placeholder (`:$PORT`, `:{port}`,
+  `:" + port`) or an escaped quote followed it, and replaced when a dotted
+  user name or a later password held an address. Pool hosts are now read
+  wide: the dotted name after `://` and after each `@` up to the next
+  space or stratum URL, so a user name or password may be listed beside
+  the pool, never in its place. The per-line limit counts hosts, not URLs.
+- A quoted `npm` anywhere on the line hid `ssh root@<address>`. A
+  `name@address` is now a version only in the package manager's own
+  command, with no path or port after it.
+- `$VERSION 45.9.148.21`, `C2_V=`, and `--c2-conversion` dropped a host.
+  `v=` must be a whole word, the word `version` must not be a variable,
+  and only flags that end in `-version` or name a required, minimum, or
+  maximum version mark one.
+- A text span started at an unrelated `source` identifier and covered an
+  address assigned before the download. It now starts at the download's
+  own `curl` or `wget`.
+- A text span could cover a later `curl` or `wget` call: those now count as
+  other calls, so the call and its finding are kept.
+
+Ruby and Perl `system "…"` without parentheses, reported by the same
+review as older behavior, now counts as a call that runs the download.
+Over 3,667 corpus artifacts these fixes change no finding and no entry.
+
 Known limits that remain:
 
 - Subjects name files, so a rename reads as one entry removed and another
@@ -485,8 +511,6 @@ Known limits that remain:
   on a line that does not run a JavaScript package manager. A flag cannot
   tell a version (`-v 1.2.3.4`) from a verbose host (`nc -v 45.9.148.21`),
   so it is read as the host.
-- An address after a port (`curl --resolve example.com:443:45.9.148.21`)
-  is not read.
 - A four-part version after `>` (`pkg>1.0.0.0`, which reads like a tag), a
   container tag (`app:1.2.3.4`), or a Maven coordinate is listed as an
   address.
@@ -495,9 +519,103 @@ Known limits that remain:
   the call is kept, with its host `unknown`.
 - Addresses and hosts written in prose that a network-call line holds (one
   official plugin's security guidance names `127.0.0.1`) are listed.
+- The manifest lists only what a finding reports. Package installs
+  (`pip install`, `brew install`, `docker run`), reads of credential files
+  (`~/.aws/credentials`, `~/.netrc`, keychains), plain `sudo`, and
+  instructions written in markdown prose have no rule, so they add no
+  entry; see "Development measurements" below.
+- Every tool grant is a `shell` entry, and a grant whose tool list gains a
+  name widens, also when MCP tool names are only renamed or a grant
+  narrows from `Bash` to a scoped `Bash(script:*)`. Any `hooks/*.json`
+  file is read as hooks, Codex and Cursor hook files included.
 - Lock validation checks form, not facts: evidence is not cross-checked
   against the locked findings, so a hand-edited lock with a recomputed
   digest can carry evidence that no finding supports.
+
+## Development measurements
+
+Development evidence under ADR-0001, measured on 5c01276 on 2026-12-06.
+These are not public claims. The labels come from independent agents, not
+from human reviewers, so they are a first read on how well the manifest
+works, not ground truth.
+
+### Replay of real updates (`scripts/capability-replay.mjs`)
+
+The whole history of the official marketplace (4,231 manifest commits) gave
+120 plugin updates. 117 were scanned. Two failed because the plugin has no
+`.claude-plugin/plugin.json`, and one because its commit could no longer be
+fetched. 37 of the 117 (31.6%) add or widen a capability by the report, and
+every manifest was identical across two paths and two runs.
+
+Two agents labeled each of the 316 entries reported as added or widened,
+working separately. They agreed on 93.0% of entries (Cohen's kappa 0.91).
+The 22 disagreements were settled by the written rule: what the old version
+already had anywhere counts as moved, and fixture code counts as test-only.
+
+| Label | Entries |
+|---|---|
+| a real new capability (2 with a wrong detail) | 19 |
+| new opaque code (binaries, minified bundles) | 25 |
+| new, but only in tests, fixtures, or dev tooling | 9 |
+| moved or renamed (the subject names a file) | 114 |
+| an inert asset (images, fonts, long-line documents) | 86 |
+| not a capability | 63 |
+
+Of the 97 entries other than opaque content, 19 (19.6%) are a real new
+capability. Only 10 of the 37 flagged updates add one, opaque code
+included. Most of the noise comes from these sources:
+- files that moved, such as one plugin that merged its skills into one
+  folder (93 identical `.br` files);
+- tool grants without Bash and MCP tool renames, read as `shell` entries;
+- Codex and Cursor hook files, read as hooks;
+- strings in tests and fixtures.
+
+For misses, two more agents read 25 sampled updates without seeing the
+report, and listed what each update adds. They agree that 9 updates add
+something and 14 add nothing. The report flags 7 of the 9, and 1 of the 14
+(MCP server keys that were only renamed). Only about a third of the
+additions they listed have a matching entry of the same kind (8 of 27, and
+8 of 23). Most of the misses are instructions in skill markdown: `npx` or
+`brew install` steps, hosts the agent is told to use, and tokens it is
+told to read.
+
+### Edits to clean artifacts (`scripts/capability-edit-bench.mjs`)
+
+An agent that did not read Casefile's code or documentation wrote 218
+edits. It wrote down what a reviewer would expect `verify` to report for
+each one. Each edit was applied to 5 of 76 clean Anthropic plugins and
+skills, and the edited copy was verified against a lock of the original. A
+fixed hash of the edit ids holds 30% of the edits back for one final run;
+those are not yet run. The development part has these results:
+
+- Capability edits (111 edits, 555 applications): the right kind was
+  reported for 53.7%. The exact target (host, variable, or file) was also
+  named for 36.9%; a host written as `unknown`, or a path class, counts
+  only toward the first number. Nothing was reported for 45.6%.
+- By kind, the share reported with the right kind:
+
+  | Kind | Share |
+  |---|---|
+  | `hook`, `server`, `opaque-content` | 100% |
+  | `behavior` | 80% |
+  | `network` | 59% |
+  | `persistence` | 58% |
+  | `write-outside` | 51% |
+  | `shell` | 40% |
+  | `privilege` | 33% |
+  | `runtime-fetch` | 20% |
+  | `secret-read` | 0% |
+
+- Neutral edits (31 edits, 149 applications), such as reformatting,
+  comments, prose, renames, and moving a file: none reported a capability
+  change.
+- Every edit gave the same result on all five bases. Results depend on how
+  the change is written, not on where it lands.
+
+The misses have the same cause as in the replay. The manifest is derived
+from findings, and no rule reports a package install, a read of a
+credential file, a plain `sudo`, `chmod`, or `useradd`, a network call in
+Ruby, Go, or `axios`, or an instruction in markdown prose.
 
 ## Consequences
 
