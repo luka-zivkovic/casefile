@@ -56,16 +56,17 @@ All notable changes to Casefile are recorded here.
   named group (a `(?<` in a class or after `\(` is not one) and legacy
   octal escapes such as `\011` are read as JavaScript reads them. Hosts on
   any code line of a unit with a host-contacting signal, including bare
-  IPv4 addresses (after a user, a flag, a protocol, or a tag; not version
-  numbers, IPv6 parts, or the start of a range) and mining-pool hosts
-  (after credentials that stop at a quote, comma, query, or fragment, with
-  subdomains, or as an address), are `network` entries, and so is a bare
-  address on a download or network-call line.
+  IPv4 addresses (kept where the text around them is ambiguous: after a
+  user, a flag, a protocol or port, or any tag; not version numbers, IPv6
+  parts, or the start of a range) and mining-pool hosts (the first address
+  after any credentials, with subdomains, or as an address), are `network`
+  entries, and so is a bare address on a download or network-call line.
 - A download that reads as text (no exec call nearby) no longer takes the
   place of a later download in the same file that runs: that one is
   reported at its own severity. Every download string on such a line is
   read as text, and quoted strings are read left to right; a quote that
-  never closes, or one after a backslash, opens no string.
+  never closes, or one after a backslash, opens no string. A download's
+  text span never covers another network call on the line.
 - Capture and tunnel host patterns bound their labels as DNS does, so a
   long run of `a-a-a-…` no longer takes seconds per line.
 - New `capability/agent-inherits-tools` (info): an agent with no `tools`

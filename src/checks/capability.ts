@@ -160,6 +160,8 @@ const EXEC_WINDOW_BEFORE = 2;
 const EXEC_WINDOW_AFTER = 3;
 
 const SHELL_DOWNLOAD_RULES = new Set(['capability/pipe-to-shell', 'capability/eval-download']);
+/** The network-call rule's pattern, to find every call on a line. */
+const NETWORK_CALL = new RegExp(LINE_RULES.find((rule) => rule.ruleId === 'capability/network-call')!.pattern!.source, 'g');
 
 /** Rules whose line reaches the network: their literal hosts become `network` facts. */
 const NETWORK_RULES = ['capability/pipe-to-shell', 'capability/eval-download', 'capability/network-call'];
@@ -251,28 +253,58 @@ function quotedStrings(line: string): QuotedStrings {
   return { around, endOf };
 }
 
+/** Where a download that reads as text sits on its line: its quoted strings, and where other network calls start. */
+interface TextLine {
+  strings: QuotedStrings;
+  /** Sorted starts of network-call matches other than `curl` or `wget` (a download's own word). */
+  calls: number[];
+}
+
+function textLine(line: string): TextLine {
+  const calls: number[] = [];
+  for (const match of line.matchAll(NETWORK_CALL)) if (!/^(?:curl|wget)$/i.test(match[0])) calls.push(match.index);
+  return { strings: quotedStrings(line), calls };
+}
+
+/** The first other network call at or after `from` and before `to`, or `to` (a binary search: `calls` is sorted). */
+function nextCall(calls: readonly number[], from: number, to: number): number {
+  let low = 0;
+  let high = calls.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (calls[mid] < from) low = mid + 1;
+    else high = mid;
+  }
+  return low < calls.length && calls[low] < to ? calls[low] : to;
+}
+
 /** Every span on the line where `rule` matches, for a line whose downloads read as text. */
-function downloadSpans(rule: LineRule, line: string, strings: QuotedStrings): Array<[number, number]> {
+function downloadSpans(rule: LineRule, line: string, text: TextLine): Array<[number, number]> {
   if (rule.pattern === undefined) return [[0, line.length]];
   const flags = rule.pattern.flags.includes('g') ? rule.pattern.flags : `${rule.pattern.flags}g`;
-  return [...line.matchAll(new RegExp(rule.pattern.source, flags))].map((match) =>
-    textSpan(line, strings, match.index, match.index + match[0].length),
-  );
+  return [...line.matchAll(new RegExp(rule.pattern.source, flags))].map((match) => textSpan(line, text, match.index, match.index + match[0].length));
 }
 
 /**
- * The text a download that reads as text occupies: the quoted string it sits
- * in, or, outside quotes, the match up to the end of the first URL after it.
+ * The text a download that reads as text occupies. Its own span is the match
+ * and the arguments after it, up to a `;`, `|`, `&`, `)`, a quote, or 200
+ * characters (`curl URL | sh -s -- --mirror URL2`, `bash <(curl -s URL)`),
+ * and never reaches another network call. The quoted string around it is the
+ * span instead when that string holds no other network call, so a quote read
+ * wrongly can add a host from text, but cannot hide a call.
  */
-function textSpan(line: string, strings: QuotedStrings, start: number, end: number): [number, number] {
-  const open = strings.around[start];
-  if (open !== -1) return [open, strings.endOf.get(open) ?? line.length];
-  // The download's own URL sits inside the match (`curl URL | sh`) or just after it (`bash <(curl -s URL)`).
-  const scheme = line.indexOf('://', start);
-  if (scheme === -1 || scheme > end + 200) return [start, end];
-  let urlEnd = scheme + 3;
-  while (urlEnd < line.length && !/[\s"'`)]/.test(line[urlEnd])) urlEnd++;
-  return [start, urlEnd];
+function textSpan(line: string, text: TextLine, start: number, end: number): [number, number] {
+  const open = text.strings.around[start];
+  if (open !== -1) {
+    const close = text.strings.endOf.get(open) ?? line.length;
+    if (nextCall(text.calls, open, close) === close) return [open, close];
+  }
+  let stop = nextCall(text.calls, start + 1, end);
+  if (stop === end) {
+    const limit = nextCall(text.calls, end, Math.min(line.length, end + 200));
+    while (stop < limit && !/[;|&)"'`]/.test(line[stop])) stop++;
+  }
+  return [start, stop];
 }
 
 /** The line with each span replaced by spaces, so what is left keeps its positions. Linear in the line and the spans. */
@@ -325,7 +357,7 @@ export function scanText(
     // Downloads on this line that read as text: their spans add no host to the line's plain network call.
     let textHere = false;
     const textSpans: Array<[number, number]> = [];
-    let strings: QuotedStrings | undefined;
+    let text: TextLine | undefined;
     for (const rule of LINE_RULES) {
       if (rule.ruleId === 'capability/network-call' && networkSubsumedHere) continue;
       // On a line whose download reads as text, the plain network call is looked for outside that text.
@@ -338,8 +370,8 @@ export function scanText(
         !lines.slice(Math.max(0, i - EXEC_WINDOW_BEFORE), i + EXEC_WINDOW_AFTER + 1).some((l) => EXEC_SINK.test(l));
       if (textOnly) {
         textHere = true;
-        strings ??= quotedStrings(current);
-        textSpans.push(...downloadSpans(rule, current, strings));
+        text ??= textLine(current);
+        textSpans.push(...downloadSpans(rule, current, text));
       }
       const earlier = reported.get(rule.ruleId);
       if (earlier === undefined || (earlier === null && !textOnly)) {
@@ -492,7 +524,8 @@ export function declaredTools(text: string, frontmatter: Record<string, string> 
   } else if (value !== null) odd = true;
   // A list with items that are not strings is reported; its tolerant reading, which keeps those
   // items' text (`- [Bash]`), is kept when there is one, so no tool drops out of the grant.
-  const keepTolerant = yaml === undefined || (tolerant !== undefined && (odd ? tolerant.trim() !== '' : sameToolNames(tolerant, yaml)));
+  // An empty tolerant reading (the value sits on the lines below the key) defers to the YAML reading.
+  const keepTolerant = yaml === undefined || (tolerant !== undefined && tolerant.trim() !== '' && (odd || sameToolNames(tolerant, yaml)));
   const tools = keepTolerant ? tolerant : yaml;
   const out: DeclaredTools = { present: true };
   if (tools !== undefined && tools.trim() !== '') out.tools = tools;

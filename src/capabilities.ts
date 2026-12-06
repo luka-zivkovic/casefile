@@ -375,45 +375,51 @@ export function lineNetworkFacts(line: string): CapabilityFact[] {
 
 const DEV_SOCKET = /\/dev\/(?:tcp|udp)\/([A-Za-z0-9.-]{1,253})\//g;
 /**
- * A bare IPv4 address that is not a version. Left out: an address right after
- * a word character, `.`, `/`, `-`, `^`, `~`, or `!`; after `:` that follows a
- * hex digit or `:` (IPv6, `::ffff:10.1.2.3`); after an operator (`==`, `>=`,
- * `~=`, `!=`); after a comparison against a name (`pkg<2.0.0.0`, `pkg>1.0.0.0`,
- * but not a tag's `>` as in `<host>…`); after a `v`, `ver`, or a name that
- * ends in `version` in an assignment, key, or tag (`VER=`, `?v=`,
- * `NODE_VERSION="`, `"version": "`, `<version>`) or after `--version`. After
- * a user (`root@…`), a flag (`-v `), a protocol (`TCP:`), or a tag it is a host.
+ * A bare IPv4 address that is not a version. Where the text around it is
+ * ambiguous the address is kept: a host lost hides more than a version
+ * listed. Left out: an address right after a word character, `.`, `/`, `-`,
+ * `^`, `~`, or `!`; inside an IPv6 address (`::ffff:10.1.2.3`); after an
+ * operator (`==`, `>=`, `~=`, `!=`) or a name and `<` (`pkg<2.0.0.0`); after
+ * `v`, `ver` as a whole name part, or a name that ends in `version`, in an
+ * assignment, key, or tag (`APP_VER=`, `?v=`, `NODE_VERSION="`,
+ * `"version": "`, `<version>`; not `C2_SERVER = "` or `resolver:`); after the word `version` (`version "1.2.3.4"`, `MyTool
+ * Version 1.2.3.4`); and after a flag that names a version (`--version`,
+ * `-RequiredVersion`). After a user (`root@…`), a flag such as `-v`, a
+ * protocol or port (`TCP4:`, `8080:`), or any tag it is a host.
  * Separators are bounded so every position is checked in constant time.
  */
 const BARE_IPV4 =
-  /(?<![\w.\/^~!-]|[\da-f:]:|[=<>~!]=|[\w"'\]]<|(?<!<[\w-]{0,63})[\w"'\]]>|\bv(?:er)?[=:]["']?|version[_"']{0,3}\s{0,3}[=:>]\s{0,3}["']?|-version\s{1,3})(\d{1,3}(?:\.\d{1,3}){3})(?![\w.])/gi;
+  /(?<![\w.\/^~!-]|::(?:[\da-f]{1,4}:){0,5}|(?:[\da-f]{1,4}:){6}|[=<>~!]=|\w<|(?<![a-z])v(?:er)?[=:]["']?|(?<![a-z])ver[_"']{0,3}\s{0,3}[=:>]\s{0,3}["']?|version[_"']{0,3}\s{0,3}[=:>]\s{0,3}["']?|\bversion\s{1,3}["']?|-[a-z]{0,30}version\s{1,3}["']?)(\d{1,3}(?:\.\d{1,3}){3})(?![\w.])/gi;
 /** A JavaScript package manager run as a command, whose `name@1.2.3.4` is a version, not a user at a host. */
-const PACKAGE_MANAGER = /(?:^|[\s;&|(])(?:npm|npx|pnpm|yarn|bunx?)\s/;
-/** At most this many addresses are read from one line; facts keep 16. */
+const PACKAGE_MANAGER = /(?:^|[\s;&|("'`])(?:npm|npx|pnpm|yarn|bunx?)\s/;
+/** At most this many distinct addresses are read from one line; facts keep 16. */
 const MAX_LINE_ADDRESSES = 64;
 
 /**
  * The bare IPv4 addresses on a line that are not versions or ranges, every
- * octet at most 255. A prefix length after an address makes it a range only
- * when the address is the range's start (`10.0.0.0/8`, `192.168.1.0/24`);
- * otherwise it is a host and a path (`45.9.148.21/1`), as with `/32`.
+ * octet at most 255, each once. A prefix length after an address, ending
+ * where a word would (`/8`, `/24"`, not `/31.sh` or `/24x`), makes it a range
+ * only when the address is the range's start (`10.0.0.0/8`,
+ * `192.168.1.0/24`); otherwise it is a host and a path (`45.9.148.21/1`), as
+ * with `/32`.
  */
 function bareIpv4s(line: string): string[] {
-  const out: string[] = [];
+  const out = new Set<string>();
   const packages = PACKAGE_MANAGER.test(line);
   for (const match of line.matchAll(BARE_IPV4)) {
-    if (out.length === MAX_LINE_ADDRESSES) break;
+    if (out.size === MAX_LINE_ADDRESSES) break;
     if (packages && line[match.index - 1] === '@') continue;
     const octets = match[1].split('.').map(Number);
     if (!octets.every((octet) => octet <= 255)) continue;
-    const prefix = /^\/(\d{1,2})(?!\d)/.exec(line.slice(match.index + match[1].length, match.index + match[1].length + 4));
+    const after = match.index + match[1].length;
+    const prefix = /^\/(\d{1,2})(?![\w.\/-])/.exec(line.slice(after, after + 4));
     if (prefix !== null && Number(prefix[1]) < 32) {
       const value = octets.reduce((sum, octet) => sum * 256 + octet, 0);
       if (value % 2 ** (32 - Number(prefix[1])) === 0) continue;
     }
-    out.push(match[1]);
+    out.add(match[1]);
   }
-  return out;
+  return [...out];
 }
 
 function addressFact(address: string): CapabilityFact {

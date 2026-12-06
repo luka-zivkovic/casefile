@@ -2513,15 +2513,13 @@ const DOTTED_QUAD = /\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/;
 /** A known pool domain, or a `stratum+…://` URL. */
 const POOL_DOMAIN = '(?:minexmr|supportxmr|moneroocean|nanopool|2miners|f2pool|hashvault|herominers|unmineable|nicehash)\\.(?:com|org|net|stream|pro)';
 const MINER_POOL = new RegExp(`stratum\\+(?:tcp|ssl|tls)://|\\b${POOL_DOMAIN}\\b`, 'i');
-/**
- * Mining-pool hosts on a line: a `stratum+…://` host (after any `user:pass@`,
- * up to its last `@` before a space, quote, `,`, `?`, `#`, or `/`) or a known
- * pool domain with its subdomains.
- */
-const MINER_HOST = new RegExp(
-  `stratum\\+(?:tcp|ssl|tls)://(?:[^/\\s"'\`,?#]{0,1024}@)?([A-Za-z0-9.-]{1,253})|\\b((?:[A-Za-z0-9-]{1,63}\\.){0,8}${POOL_DOMAIN})\\b`,
-  'gi',
-);
+const STRATUM_URL = /stratum\+(?:tcp|ssl|tls):\/\//gi;
+const POOL_NAME = new RegExp(`\\b((?:[A-Za-z0-9-]{1,63}\\.){0,8}${POOL_DOMAIN})\\b`, 'gi');
+/** A dotted name or address, an optional port, and then the end of the address. */
+const POOL_ADDRESS = /([A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,8})\.?(?::\d{1,5})?(?=$|[\s/"'`,?#;)\]}&|<>])/y;
+/** Per line: stratum URLs read, and `@` signs tried in one URL's credentials. */
+const MAX_STRATUM_URLS = 16;
+const MAX_CREDENTIAL_ATS = 16;
 
 /** The pool hosts on a miner signal's line, with the pool it named unless a host on the line is under it. */
 function poolHosts(line: string, detail: string | undefined): Array<string | undefined> {
@@ -2530,13 +2528,37 @@ function poolHosts(line: string, detail: string | undefined): Array<string | und
   return named !== undefined && hosts.some((host) => host.toLowerCase() === named || host.toLowerCase().endsWith(`.${named}`)) ? hosts : [detail, ...hosts];
 }
 
+/**
+ * Mining-pool hosts on a line. A `stratum+…://` URL names its pool right
+ * after `://` (`pool.example.org:3333,`), or after credentials: then the pool
+ * is the first `@` followed by a dotted name or address and the end of the
+ * address, so a password may hold `@`, `,`, `#`, `?`, or a quote, and a
+ * password or rig id written later on the line is not read as the pool. A
+ * known pool domain, with its subdomains, is a pool host anywhere.
+ */
 function minerHosts(line: string): string[] {
   const out: string[] = [];
-  for (const match of line.matchAll(MINER_HOST)) {
+  const add = (host: string) => {
     // A fully qualified name may end in a dot (`pool.example.org.`).
-    out.push((match[1] ?? match[2]).replace(/\.+$/, ''));
-    if (out.length === 16) break;
+    const name = host.replace(/\.+$/, '');
+    if (out.length < 16 && !out.includes(name)) out.push(name);
+  };
+  let urls = 0;
+  for (const match of line.matchAll(STRATUM_URL)) {
+    if (++urls > MAX_STRATUM_URLS) break;
+    const start = match.index + match[0].length;
+    POOL_ADDRESS.lastIndex = start;
+    let found = POOL_ADDRESS.exec(line);
+    let ats = 0;
+    for (let k = start; found === null && k < Math.min(line.length, start + 1024) && !/\s/.test(line[k]); k++) {
+      if (line[k] !== '@') continue;
+      if (++ats > MAX_CREDENTIAL_ATS) break;
+      POOL_ADDRESS.lastIndex = k + 1;
+      found = POOL_ADDRESS.exec(line);
+    }
+    if (found !== null) add(found[1]);
   }
+  for (const match of line.matchAll(POOL_NAME)) add(match[1]);
   return out;
 }
 

@@ -432,6 +432,30 @@ fixed in the commit that follows it. Casefile now:
 
 A lone-CR agent with `tools: []` now gets the same entry as with LF.
 
+A seventh independent review reproduced six more regressions of those
+fixes, fixed in the commit that follows it. Rather than tune each case,
+the readings now fail wide where the text is ambiguous:
+
+- A text span never covers another network call. The quoted string around
+  a download is its span only when that string holds no other call;
+  otherwise the span is the download and its arguments, up to `;`, `|`,
+  `&`, `)`, or a quote. A quote read wrongly can add a host from text, but
+  cannot hide a call: 2,323 random lines with a text download and a real
+  call all kept the call's host.
+- A stratum URL's pool is the address right after `://`, or else the first
+  `@` followed by a dotted name or address and the end of the address, so
+  a password may hold `,`, `#`, `?`, `@`, or a quote.
+- A bare address is kept after any tag (`<host type="c2">`, `</b>`), a
+  port or protocol (`TCP4:`, `8080:`), and a name that only ends in `ver`
+  (`C2_SERVER = "…"`, which an intermediate version of this fix lost in
+  four corpus samples before the corpus check caught it); it is left out
+  after `--version "…"`, `-RequiredVersion`, the word `version`, `APP_VER=`,
+  and `"npm install pkg@…"`. The per-line limit counts each address once,
+  and a prefix length must end the token (`/31.sh` is a path).
+
+An empty grant list written on the line below the key gets the same entry
+with every line ending.
+
 Known limits that remain:
 
 - Subjects name files, so a rename reads as one entry removed and another
@@ -463,6 +487,12 @@ Known limits that remain:
   so it is read as the host.
 - An address after a port (`curl --resolve example.com:443:45.9.148.21`)
   is not read.
+- A four-part version after `>` (`pkg>1.0.0.0`, which reads like a tag), a
+  container tag (`app:1.2.3.4`), or a Maven coordinate is listed as an
+  address.
+- A URL inside a download's own quoted text is part of that text, even
+  when the string is a call's argument (`fetch('https://… curl x | sh')`):
+  the call is kept, with its host `unknown`.
 - Addresses and hosts written in prose that a network-call line holds (one
   official plugin's security guidance names `127.0.0.1`) are listed.
 - Lock validation checks form, not facts: evidence is not cross-checked
