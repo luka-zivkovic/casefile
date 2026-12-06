@@ -154,12 +154,35 @@ const SLASH_COMMENT_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts']);
 const EXEC_SINK =
   /\b(eval|exec\w*|spawn\w*|system|popen|Popen|check_output|check_call|call|run|shell_exec|passthru)\s*\(|child_process|subprocess|os\.system|shell\s*=\s*True|\bqx\s*[({[\/|!'"]|%x[({[]|\bIO\.popen\b|\bOpen3\b/;
 /**
- * Ruby and Perl `system "…"` or `exec "…"` without parentheses, where a
- * statement starts (a line, `;`, a brace, `(`, `=`, `&&`, `||`, or a keyword
- * such as `do` or `unless`): read only in Ruby and Perl, so prose such as
+ * Ruby and Perl `system "…"`, `exec "…"`, or Ruby `spawn "…"` without
+ * parentheses, in any position (`Kernel.system`, `CORE::system`, a block, a
+ * condition, a method argument), read only in Ruby and Perl and not in a
+ * comment, nor after another word inside a quoted string, so prose such as
  * `"operating system '%s'"` is no call.
  */
-const RUBY_PERL_CALL = /(?:^|[;{}(=]|&&|\|\||\b(?:do|then|else|and|or|not|unless|if|return)\b)\s*(?:system|exec)\s+["'`]/;
+const RUBY_PERL_CALL = /\b(?:system|exec|spawn)\s+\\?["'`]/g;
+function rubyPerlCall(line: string): boolean {
+  if (line.search(RUBY_PERL_CALL) === -1) return false;
+  const { around } = quotedStrings(line);
+  // A comment starts at a `#` outside any string, at the line's start or after a space (`$#a` is no comment).
+  let comment = line.length;
+  for (let k = 0; k < line.length; k++) {
+    if (line[k] === '#' && around[k] === -1 && (k === 0 || /\s/.test(line[k - 1]))) {
+      comment = k;
+      break;
+    }
+  }
+  for (const match of line.matchAll(RUBY_PERL_CALL)) {
+    if (match.index >= comment) break;
+    if (around[match.index] === -1) return true;
+    // Inside a string it is prose only after another word (`"operating system '%s'"`); right after the
+    // quote it may be code the string runs (`eval "system \"…\""`), so it counts.
+    let k = match.index - 1;
+    while (k > around[match.index] && /\s/.test(line[k])) k--;
+    if (k === around[match.index] || !/\w/.test(line[k])) return true;
+  }
+  return false;
+}
 /** Ruby and Perl backticks run their contents as a shell command. */
 const BACKTICK_COMMAND = /`[^`]*\b(?:curl|wget)\b[^`]*`/;
 /** Lines before and after a match where the call that runs it may sit (a command built on one line, run on the next). */
@@ -372,6 +395,13 @@ export function scanText(
   const { lines, truncatedLines } = splitLinesCapped(text);
   if (truncatedLines.length > 0) findings.push(truncationFinding(relFile, truncatedLines));
   const dialect = language === 'shell' ? undefined : scriptDialect(relFile, text);
+  // Whether each line holds a Ruby or Perl call without parentheses, read once per line.
+  const rubyCalls = new Map<number, boolean>();
+  const rubyCallAt = (k: number): boolean => {
+    let found = rubyCalls.get(k);
+    if (found === undefined) rubyCalls.set(k, (found = rubyPerlCall(lines[k])));
+    return found;
+  };
   for (let i = 0; i < lines.length; i++) {
     const current = lines[i];
     if (isCommentLine(current.trim(), language)) continue;
@@ -393,7 +423,7 @@ export function scanText(
         !(dialect !== undefined && BACKTICK_COMMAND.test(current)) &&
         !lines
           .slice(Math.max(0, i - EXEC_WINDOW_BEFORE), i + EXEC_WINDOW_AFTER + 1)
-          .some((l) => EXEC_SINK.test(l) || (dialect !== undefined && RUBY_PERL_CALL.test(l)));
+          .some((l, j) => EXEC_SINK.test(l) || (dialect !== undefined && rubyCallAt(Math.max(0, i - EXEC_WINDOW_BEFORE) + j)));
       if (textOnly) {
         textHere = true;
         text ??= textLine(current);

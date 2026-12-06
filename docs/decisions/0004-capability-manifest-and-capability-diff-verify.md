@@ -493,8 +493,8 @@ six older fail-narrow readings, fixed in the commit that follows it:
 - The Ruby and Perl `system "…"` reading matched prose (`operating system
   '%s'`, a comment `system "out of the box"`) and made a printed install
   hint critical. It now applies only in a Ruby or Perl file (by extension
-  or shebang), at the start of a statement, after an assignment or an opening bracket, or
-  after a condition keyword.
+  or shebang); the tenth review below replaced the statement-start rule
+  this commit added.
 - Sixteen dotted user names, or nine pool URLs with dotted workers, filled
   the per-line host limit and pushed the pool out. User names, passwords,
   and malformed names no longer count, the signal's own hosts come first,
@@ -515,6 +515,37 @@ six older fail-narrow readings, fixed in the commit that follows it:
 Over the same 3,667 corpus artifacts these fixes change no finding and no
 entry, compared with the previous commit; the repository's tests pin each
 reproduced case.
+
+A tenth independent review reproduced three fail-narrow regressions of
+those fixes, fixed in the commit that follows it:
+
+- The statement-start rule for Ruby and Perl lost `Kernel.system "…"`,
+  `CORE::system "…"`, and calls in a block (`{ |u| system "…" }`), after
+  `begin`, `!`, or `?`, and as a method argument, so a pipe to a shell
+  there read as text. In a Ruby or Perl file, `system "…"`, `exec "…"`,
+  and Ruby `spawn "…"` without parentheses now count wherever they stand,
+  except in a comment or after another word inside a quoted string (the
+  prose shape `"operating system '%s'"`).
+- One URL per host was kept on a signal's line, so a host reached over
+  both HTTPS and HTTP showed only the first transport. Every transport a
+  host is reached over on the line is kept, a `/dev/tcp/` socket's
+  included.
+- Pool names written again in other letter case each took room before
+  they were lowered, so 65 case variants of a decoy pushed the pool out
+  with no `capability-limit`. Names are lowered before they count.
+
+It also corrected two claims of the ninth section: a dotted user name such
+as `w.worker` is host-shaped, so it is listed and counts toward the limit
+(names that are no host shape do not), and a known pool domain read only
+nine labels, so a longer name was listed cut. Known pool domains now take
+up to 16 labels. Older gaps it found are fixed as well: the URL limit
+counted URLs, not hosts, so 65 copies of one URL pushed another host out;
+an IPv6 host in brackets (`http://[::ffff:203.0.113.9]/`) read as
+`unknown`; and a pool after a glued `-opool…:3333` or a single-quoted
+`'url':` was not read.
+
+Over the same 3,667 corpus artifacts these fixes change no finding and no
+entry, compared with the ninth review's parent.
 
 Known limits that remain:
 
@@ -551,12 +582,16 @@ Known limits that remain:
   Reading those as hosts would list every four-part version in a build
   script.
 - A pool written with no scheme is read only after a miner's `-o` or
-  `--url` or a config's `"url":`, and only with a port: `-o pool.evil.org`
-  cannot be told from an output file. A known pool domain is read with or
-  without a port.
-- Ruby and Perl `system "…"` without parentheses in other positions (an
-  array element, a hash value, a method argument without brackets) is not
-  read as a call, so a download string there can still read as text.
+  `--url` or a config's `"url":` or `'url':`, and only with a port:
+  `-o pool.evil.org` cannot be told from an output file. A known pool
+  domain is read with or without a port.
+- Ruby and Perl `system "…"` after another word inside a quoted string
+  (`"sh -c system '…'"`) is read as prose, not a call, and the word
+  `system` before a string in a file of another language is never a call.
+  A Ruby or Perl call written another way than these keeps the nearby
+  download as text unless the call has parentheses.
+- A camelCase name that ends in `Version` (`appVersion = "1.2.3.4"`) is
+  not read as a version marker, so its value is listed as an address.
 - A four-part version after `>` (`pkg>1.0.0.0`, which reads like a tag), a
   container tag (`app:1.2.3.4`), or a Maven coordinate is listed as an
   address.

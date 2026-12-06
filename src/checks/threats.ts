@@ -2514,7 +2514,7 @@ const DOTTED_QUAD = /\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/;
 const POOL_DOMAIN = '(?:minexmr|supportxmr|moneroocean|nanopool|2miners|f2pool|hashvault|herominers|unmineable|nicehash)\\.(?:com|org|net|stream|pro)';
 const MINER_POOL = new RegExp(`stratum\\+(?:tcp|ssl|tls)://|\\b${POOL_DOMAIN}\\b`, 'i');
 const STRATUM_URL = /stratum\+(?:tcp|ssl|tls):\/\//gi;
-const POOL_NAME = new RegExp(`\\b((?:[A-Za-z0-9-]{1,63}\\.){0,8}${POOL_DOMAIN})\\b`, 'gi');
+const POOL_NAME = new RegExp(`\\b((?:[A-Za-z0-9-]{1,63}\\.){0,14}${POOL_DOMAIN})\\b`, 'gi');
 /**
  * A dotted name or address, ending where a host name cannot go on: a port, a
  * quote, a placeholder (`:$PORT`, `:{port}`, `:" + port`), or the line's end.
@@ -2525,8 +2525,11 @@ const MAX_CREDENTIAL_ATS = 16;
 const CREDENTIAL_WINDOW = 1024;
 /** One past the per-finding limit, so a cut shows as `capability-limit` rather than a silent drop. */
 const MAX_POOL_HOSTS = MAX_SUBJECTS_PER_FINDING + 1;
-/** A pool written with no scheme, as a miner's `-o` / `--url` option or a config's `"url"` (xmrig's documented forms). */
-const POOL_OPTION = /(?:^|[\s"'])(?:-o|--url)(?:\s+|=)["']?(?=[A-Za-z0-9])|"url"\s*:\s*"(?=[A-Za-z0-9])/;
+/**
+ * A pool written with no scheme, as a miner's `-o` (also glued, `-opool…`) or
+ * `--url` option, or a config's `"url"` or `'url'` key (xmrig's documented forms).
+ */
+const POOL_OPTION = /(?:^|[\s"'])(?:-o(?:\s+|=)?|--url(?:\s+|=))["']?(?=[A-Za-z0-9])|(["'])url\1\s*:\s*["'](?=[A-Za-z0-9])/;
 const POOL_OPTIONS = new RegExp(POOL_OPTION.source, 'g');
 /** A name or address with a port: what a pool option holds (`-o out.bin` names no pool). */
 const POOL_WITH_PORT = /([A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,15})\.?:\d{1,5}(?!\d)/y;
@@ -2552,8 +2555,9 @@ function poolHosts(line: string, detail: string | undefined): Array<string | und
 function minerHosts(line: string): string[] {
   const out: string[] = [];
   const add = (host: string) => {
-    // A fully qualified name may end in a dot (`pool.example.org.`). A name that is no host shape uses no room.
-    const name = host.replace(/\.+$/, '');
+    // A fully qualified name may end in a dot (`pool.example.org.`). A name that is no host shape uses no
+    // room, and nor does a name written again in other letter case (hosts are listed in lower case).
+    const name = host.replace(/\.+$/, '').toLowerCase();
     if (out.length < MAX_POOL_HOSTS && isServiceHost(name) && !out.includes(name)) out.push(name);
   };
   for (const match of line.matchAll(POOL_OPTIONS)) {

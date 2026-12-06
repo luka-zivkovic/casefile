@@ -352,10 +352,18 @@ export const UNKNOWN_NETWORK: CapabilityFact = { kind: 'network', subject: 'unkn
 /** Literal URLs on a line, bounded so a long line stays linear. */
 export function literalUrls(line: string): string[] {
   const out: string[] = [];
+  // The limit counts hosts, not URLs, so one host written many times cannot push another out.
+  const hosts = new Set<string>();
   // `$` ends a URL too: in shell and templates it starts a variable, so the rest is not literal.
-  for (const match of line.matchAll(/\b(?:https?|wss?|ftps?):\/\/[^\s"'`<>()[\]{}\\|$]{1,300}/gi)) {
-    out.push(match[0].replace(/[.,;:!?]+$/, ''));
-    if (out.length > MAX_SUBJECTS_PER_FINDING) break;
+  // An IPv6 host is written in brackets (`http://[::ffff:203.0.113.9]/`).
+  for (const match of line.matchAll(/\b(?:https?|wss?|ftps?):\/\/(?:\[[0-9A-Fa-f:.]{2,45}\][^\s"'`<>()[\]{}\\|$]{0,300}|[^\s"'`<>()[\]{}\\|$]{1,300})/gi)) {
+    const url = match[0].replace(/[.,;:!?]+$/, '');
+    const host = urlTarget(url).host;
+    if (!hosts.has(host)) {
+      if (hosts.size > MAX_SUBJECTS_PER_FINDING) break;
+      hosts.add(host);
+    }
+    out.push(url);
   }
   return out;
 }
@@ -447,37 +455,42 @@ export function isServiceHost(name: string): boolean {
 
 export function threatNetworkFacts(line: string, options: { serviceHosts?: readonly (string | undefined)[] } = {}): CapabilityFact[] {
   const facts: CapabilityFact[] = [];
-  const hosts = new Set<string>();
+  // Hosts listed, and the transports each was listed with: a host may be reached over several.
+  const hosts = new Map<string, Set<string>>();
   // One past the per-finding limit, so a cut shows as `capability-limit` rather than a silent drop.
   const full = () => hosts.size > MAX_SUBJECTS_PER_FINDING;
-  const add = (host: string, transport: UrlTarget['transport']) => {
-    const name = host.toLowerCase();
-    if (hosts.has(name) || full()) return;
-    hosts.add(name);
-    const address = IPV4.test(name) ? 'ip' : 'name';
-    facts.push({ kind: 'network', subject: name, attributes: { transport: LOOPBACK.test(name) ? 'local' : transport, address } });
-  };
-  const urlFacts = literalUrls(line).map(networkFact).filter((fact) => fact !== UNKNOWN_NETWORK);
   const push = (fact: CapabilityFact) => {
-    if (hosts.has(fact.subject) || full()) return;
-    hosts.add(fact.subject);
+    const transport = String(fact.attributes?.transport);
+    let seen = hosts.get(fact.subject);
+    if (seen === undefined) {
+      if (full()) return;
+      hosts.set(fact.subject, (seen = new Set()));
+    }
+    if (seen.has(transport)) return;
+    seen.add(transport);
     facts.push(fact);
   };
+  const hostFact = (host: string, transport: UrlTarget['transport']): CapabilityFact => {
+    const name = host.toLowerCase();
+    const address = IPV4.test(name) ? 'ip' : 'name';
+    return { kind: 'network', subject: name, attributes: { transport: LOOPBACK.test(name) ? 'local' : transport, address } };
+  };
+  const urlFacts = literalUrls(line).map(networkFact).filter((fact) => fact !== UNKNOWN_NETWORK);
   const sockets = new Set([...line.matchAll(DEV_SOCKET)].map((match) => match[1].toLowerCase()));
-  // The services a signal named come first, so a long line cannot push them out; a URL or
-  // socket for the same host on the line still gives it its transport.
+  // The services a signal named come first, so a long line cannot push them out. A URL or socket for
+  // the same host on the line gives it its transports; with neither, its transport is unknown.
   for (const service of options.serviceHosts ?? []) {
     if (service === undefined || service.includes('://')) continue;
-    const name = service.trim();
-    if (!isServiceHost(name)) continue;
-    const lower = name.toLowerCase();
-    const viaUrl = urlFacts.find((fact) => fact.subject === lower);
-    if (viaUrl !== undefined) push(viaUrl);
-    else add(name, sockets.has(lower) ? 'plaintext' : 'unknown');
+    const name = service.trim().toLowerCase();
+    if (!isServiceHost(name) || hosts.has(name)) continue;
+    const viaUrl = urlFacts.filter((fact) => fact.subject === name);
+    for (const fact of viaUrl) push(fact);
+    if (sockets.has(name)) push(hostFact(name, 'plaintext'));
+    if (viaUrl.length === 0 && !sockets.has(name)) push(hostFact(name, 'unknown'));
   }
   for (const fact of urlFacts) push(fact);
-  for (const host of sockets) add(host, 'plaintext');
-  for (const address of bareIpv4s(line)) add(address, 'unknown');
+  for (const host of sockets) push(hostFact(host, 'plaintext'));
+  for (const address of bareIpv4s(line)) if (!hosts.has(address)) push(hostFact(address, 'unknown'));
   return facts.length === 0 ? [UNKNOWN_NETWORK] : facts;
 }
 

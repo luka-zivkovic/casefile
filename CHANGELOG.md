@@ -61,11 +61,14 @@ All notable changes to Casefile are recorded here.
   variable, or any tag; not version numbers, IPv6 parts, or the start of a
   range) and mining-pool hosts (read wide: the name after `stratum+…://`
   and after each `@` in its credentials, with subdomains, or as an
-  address; a name with a port after a miner's `-o` or `--url` or a
-  config's `"url":`), are `network` entries, and so is a bare address on a
+  address; a name with a port after a miner's `-o` (also glued) or
+  `--url` or a config's `"url":` or `'url':`), are `network` entries, and so is a bare address on a
   download or network-call line. A host a signal names is listed before
-  the line's other hosts, with the transport of its URL, and user names,
-  passwords, and malformed names do not count toward the limit.
+  the line's other hosts, with every transport the line reaches it over
+  (its URLs and `/dev/tcp/` sockets), and the limit counts distinct hosts:
+  a name that is no host shape, a name repeated in other letter case, and
+  a URL repeated for one host take no room. An IPv6 URL host in brackets
+  is read.
 - A download that reads as text (no exec call nearby) no longer takes the
   place of a later download in the same file that runs: that one is
   reported at its own severity. Every download string on such a line is
@@ -74,10 +77,12 @@ All notable changes to Casefile are recorded here.
   text span starts at its own lower-case `curl` or `wget`, ends at the
   latest where the string it starts in closes, and never covers another
   network call on the line, another `curl` or `wget` included.
-- In Ruby and Perl files, `system "…"` and `exec "…"` without parentheses
-  at the start of a statement count as a call that runs a download, so
-  `system "curl … | sh"` is no longer read as text; the word `system`
-  before a string in prose or in other languages is not a call.
+- In Ruby and Perl files, `system "…"`, `exec "…"`, and Ruby `spawn "…"`
+  without parentheses count as a call that runs a download wherever they
+  stand (`Kernel.system`, a block, a condition, a method argument), so
+  `system "curl … | sh"` is no longer read as text. Not in a comment,
+  after another word inside a string (`"operating system '%s'"`), or in
+  other languages.
 - Development harnesses, not published: `scripts/capability-edit-bench.mjs`
   applies a catalog of edits to clean plugins and skills and scores what
   `verify` reports; `scripts/capability-replay.mjs` replays marketplace
