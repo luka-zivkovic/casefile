@@ -199,6 +199,13 @@ function lineFacts(ruleId: string, line: string, relFile: string): CapabilityFac
   return [];
 }
 
+/** The line with each span replaced by spaces, so what is left keeps its positions. */
+function blankSpans(line: string, spans: ReadonlyArray<[number, number]>): string {
+  let out = line;
+  for (const [start, end] of spans) out = out.slice(0, start) + ' '.repeat(end - start) + out.slice(end);
+  return out;
+}
+
 function isCommentLine(trimmed: string, language: ScriptLanguage): boolean {
   if (language === 'slash') return trimmed.startsWith('//');
   return trimmed.startsWith('#') && !trimmed.startsWith('#!');
@@ -230,8 +237,9 @@ export function scanText(
     // A pipe-to-shell / eval-download match on THIS line subsumes the generic
     // network-call rule for THIS line only (other lines still report freely).
     let networkSubsumedHere = false;
-    // A download on this line that reads as text: the line's plain network call adds no host either.
+    // Downloads on this line that read as text: their spans add no host to the line's plain network call.
     let textHere = false;
+    const textSpans: Array<[number, number]> = [];
     for (const rule of LINE_RULES) {
       if (rule.ruleId === 'capability/network-call' && networkSubsumedHere) continue;
       if (!(rule.matcher ? rule.matcher(current) : rule.pattern!.test(current))) continue;
@@ -240,7 +248,11 @@ export function scanText(
         SHELL_DOWNLOAD_RULES.has(rule.ruleId) &&
         !(dialect !== undefined && BACKTICK_COMMAND.test(current)) &&
         !lines.slice(Math.max(0, i - EXEC_WINDOW_BEFORE), i + EXEC_WINDOW_AFTER + 1).some((l) => EXEC_SINK.test(l));
-      if (textOnly) textHere = true;
+      if (textOnly) {
+        textHere = true;
+        const m = rule.pattern?.exec(current);
+        textSpans.push(m ? [m.index, m.index + m[0].length] : [0, current.length]);
+      }
       if (!seen.has(rule.ruleId)) {
         seen.add(rule.ruleId);
         // Only the line that reports the download hides the plain network-call finding.
@@ -258,11 +270,15 @@ export function scanText(
       // A download that only appears as text is not a capability; neither is a
       // rule whose reported finding was text, since its evidence would not hold.
       const target = reported.get(rule.ruleId);
-      // A download that reads as text adds no facts here, nor does the line's plain network
-      // call, which is that text too; the line's other matches (a secret read) still do.
-      if (target && !textOnly && !(textHere && rule.ruleId === 'capability/network-call')) {
-        withCapability(target, ...lineFacts(rule.ruleId, current, relFile));
+      // A download that reads as text adds no facts here. The line's plain network call adds the
+      // hosts outside that text, if a call is still there; other matches (a secret read) still add theirs.
+      if (!target || textOnly) continue;
+      if (textHere && rule.ruleId === 'capability/network-call') {
+        const rest = blankSpans(current, textSpans);
+        if (rule.pattern!.test(rest)) withCapability(target, ...lineFacts(rule.ruleId, rest, relFile));
+        continue;
       }
+      withCapability(target, ...lineFacts(rule.ruleId, current, relFile));
     }
   }
   findings.push(...detectThreats(text, relFile, context, language, line === undefined ? { dialect } : { line, dialect }));
@@ -348,22 +364,48 @@ function hasUnscopedBash(tools: string): boolean {
 }
 
 /** What a frontmatter declares under a tool-grant key such as `tools` or `allowed-tools`. */
-export type DeclaredTools = { tools: string } | { present: boolean } | { unreadable: number };
+export interface DeclaredTools {
+  /** Whether the key is declared at all. */
+  present: boolean;
+  /** The grant text to read, when the declaration names tools. */
+  tools?: string;
+  /** The line of a declaration in YAML Casefile does not read, or with items that are not tool names. */
+  unreadable?: number;
+}
+
+function sameToolNames(a: string, b: string): boolean {
+  return toolNames(a).join('\n') === toolNames(b).join('\n');
+}
 
 /**
- * The tool grant under `key`. The tolerant parser reads the usual forms; a key
- * it does not see, such as a quoted key with escapes, is looked up with the
- * YAML subset reader, which reports a form it does not follow as unreadable.
+ * The tool grant under `key`, read both with the tolerant parser
+ * (`frontmatter`, or `undefined` when it could not read the frontmatter) and
+ * with the YAML subset reader. Where the two disagree on the tool names, the
+ * YAML reading wins (`tools: Read,` continued by `  Bash` on the next line is
+ * one plain scalar); where they agree, the tolerant text is kept so messages
+ * stay as they were. A form the subset reader does not follow, or a list
+ * with items that are not strings, is reported as unreadable.
  */
-export function declaredTools(text: string, frontmatter: Record<string, string>, key: string): DeclaredTools {
-  if (Object.prototype.hasOwnProperty.call(frontmatter, key)) return frontmatter[key] ? { tools: frontmatter[key] } : { present: true };
+export function declaredTools(text: string, frontmatter: Record<string, string> | undefined, key: string): DeclaredTools {
+  const tolerant = frontmatter !== undefined && Object.prototype.hasOwnProperty.call(frontmatter, key) ? frontmatter[key] : undefined;
   const declared = frontmatterValue(text, key);
-  if (declared === undefined) return { present: false };
-  if ('unreadable' in declared) return { unreadable: declared.line };
+  if (declared === undefined) return tolerant === undefined ? { present: false } : { present: true, tools: tolerant || undefined };
+  if ('unreadable' in declared) return { present: true, tools: tolerant || undefined, unreadable: declared.line };
   const value = declared.value;
-  if (typeof value === 'string' && value.trim() !== '') return { tools: value };
-  if (Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === 'string')) return { tools: value.join(', ') };
-  return { present: true };
+  let yaml: string | undefined;
+  let odd = false;
+  if (typeof value === 'string') yaml = value;
+  else if (typeof value === 'number' || typeof value === 'boolean') yaml = String(value);
+  else if (Array.isArray(value)) {
+    const names = value.filter((item): item is string => typeof item === 'string');
+    odd = names.length !== value.length;
+    yaml = names.join(', ');
+  } else if (value !== null) odd = true;
+  const tools = yaml === undefined || (tolerant !== undefined && sameToolNames(tolerant, yaml)) ? tolerant : yaml;
+  const out: DeclaredTools = { present: true };
+  if (tools !== undefined && tools.trim() !== '') out.tools = tools;
+  if (odd) out.unreadable = declared.line;
+  return out;
 }
 
 /** The finding for a tool grant written in YAML that Casefile does not read. */
@@ -387,15 +429,16 @@ export function capabilityCheck(ctx: CheckContext): Finding[] {
     const relSkill = relTo(ctx.root, skillFile);
     const text = readTextChecked({ abs: skillFile, rel: relSkill }, findings);
     if (text === null) continue;
-    let fm: Record<string, string>;
+    let fm: Record<string, string> | undefined;
     try {
       ({ frontmatter: fm } = parseFrontmatter(text));
     } catch {
-      continue;
+      // The tolerant parser splits lines on LF only; the subset reader still reads the grant.
+      fm = undefined;
     }
     const declared = declaredTools(text, fm, 'allowed-tools');
-    if ('unreadable' in declared) findings.push(unreadableToolsFinding('skill', 'allowed-tools', relSkill, declared.unreadable));
-    const tools = 'tools' in declared ? declared.tools : '';
+    if (declared.unreadable !== undefined) findings.push(unreadableToolsFinding('skill', 'allowed-tools', relSkill, declared.unreadable));
+    const tools = declared.tools;
     if (tools) {
       findings.push(
         withCapability(finding('capability/allowed-tools', 'info', `skill declares allowed-tools: ${tools}`, relSkill), {

@@ -327,6 +327,30 @@ is ignored) or that puts an entry under a file or symlink, checks the real
 path of every parent before it writes, and keeps its moved copies outside
 the snapshot directory.
 
+A third independent review reproduced five more defects, fixed in the
+commit that follows it. Casefile now:
+
+- reads mining-pool hosts and bare IPv4 addresses on every code line of a
+  unit with a host-contacting signal, which the second round had dropped
+  (it lost real command-and-control and pool hosts in five corpus
+  artifacts); file names in a signal's detail stay out;
+- reads quantifier digits and `\k<name>` references without a window, so a
+  long `{000…0}` or group name cannot make a matcher read as specific;
+- marks every control character in file paths and manifest text instead of
+  removing it, accepts `\` and `C:` as file-name characters in the
+  `/`-joined paths it writes, and validates every lock it writes before
+  returning it;
+- reads every tool grant with the YAML subset reader too, and prefers its
+  reading where the two readers disagree;
+- keeps a host written beside a download that reads as text, outside that
+  text's span.
+
+It also records the matcher text (`pattern`) and reads a matcher on an
+event that ignores matchers as `all`. CURRENT: Claude Code's hooks
+reference (read 2026-12-06) lists ten events without matcher support and
+reads a matcher of only letters, digits, `_`, `-`, spaces, `,`, and `|` as
+exact names, anything else as an unanchored JavaScript regular expression.
+
 Known limits that remain:
 
 - Subjects name files, so a rename reads as one entry removed and another
@@ -341,9 +365,17 @@ Known limits that remain:
 - The harness fetches only over HTTPS and writes snapshots from raw blobs
   (no checkout, archive, attributes, or filter drivers); a plugin whose
   source is not a plain HTTPS git remote is not replayed.
-- C0 controls are still removed, not marked, so two file names that
-  differ only by one still merge in report text and in the manifest. This
-  predates the manifest.
+- Finding messages still remove C0 controls and escape sequences; file
+  paths and manifest text mark them.
+- A tool grant in a flow list spread over several lines (one official
+  plugin command writes `allowed-tools` this way) is reported as not read
+  rather than read; reading it needs the YAML subset reader to follow
+  multi-line flow collections.
+- An agent whose frontmatter uses lone CR line endings is not reported as
+  inheriting tools when it declares none.
+- A hook matcher that is an enumerated alternation of every letter, and
+  environment variables in a server's configuration (`NODE_OPTIONS`,
+  `LD_PRELOAD`), are not read.
 - A file name that holds a literal `<U+202E>` reads the same as one that
   holds the override itself.
 - Lock validation checks form, not facts: evidence is not cross-checked

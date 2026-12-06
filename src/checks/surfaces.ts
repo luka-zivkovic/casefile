@@ -30,7 +30,7 @@ import { frontmatterValue } from '../yaml-subset.js';
 import type { Finding, MarketplaceEntryRef } from '../types.js';
 import { isBinaryFile, VENDORED_DIRS, type WalkEntry } from '../walk.js';
 import { declaredTools, isBroadToolGrant, scanText, unreadableToolsFinding } from './capability.js';
-import { literalUrls, matcherBreadth, networkFact, toolNames, urlTarget, withCapability, type CapabilityFact } from '../capabilities.js';
+import { literalUrls, matcherAttributes, networkFact, toolNames, urlTarget, withCapability, type CapabilityFact } from '../capabilities.js';
 import { finding, readTextChecked, relTo, type CheckContext } from './context.js';
 import { fetchName, runtimeFetches } from './runtime-fetch.js';
 
@@ -520,7 +520,7 @@ class SurfaceScan {
             {
               kind: 'hook',
               subject: subject(action.event),
-              attributes: { matcher: matcherBreadth(action.matcher), action: 'command', command: action.command },
+              attributes: { ...matcherAttributes(action.matcher, action.event), action: 'command', command: action.command },
             },
           ),
         );
@@ -539,7 +539,7 @@ class SurfaceScan {
             {
               kind: 'hook',
               subject: subject(action.event),
-              attributes: { matcher: matcherBreadth(action.matcher), action: 'url', host: urlTarget(action.url).host },
+              attributes: { ...matcherAttributes(action.matcher, action.event), action: 'url', host: urlTarget(action.url).host },
             },
             networkFact(action.url),
           ),
@@ -949,22 +949,21 @@ class SurfaceScan {
     }
     this.frontmatterSurfaces(text, rel, kind);
     if (kind === 'skill') return; // skill allowed-tools are reported by the capability check
-    let frontmatter: Record<string, string>;
+    let frontmatter: Record<string, string> | undefined;
     try {
       ({ frontmatter } = parseFrontmatter(text));
     } catch {
-      return;
+      // The tolerant parser splits lines on LF only; the subset reader still reads the grant.
+      frontmatter = undefined;
     }
     const key = kind === 'command' ? 'allowed-tools' : 'tools';
     const declared = declaredTools(text, frontmatter, key);
-    if ('unreadable' in declared) {
-      // The grant may be there in a form Casefile does not read: a coverage gap, not an inherited grant.
-      this.findings.push(unreadableToolsFinding(kind, key, rel, declared.unreadable));
-      return;
-    }
-    const tools = 'tools' in declared ? declared.tools : '';
+    // A grant in a form Casefile does not read is a coverage gap, not an inherited grant.
+    if (declared.unreadable !== undefined) this.findings.push(unreadableToolsFinding(kind, key, rel, declared.unreadable));
+    const tools = declared.tools;
     if (!tools) {
-      if (kind === 'agent' && 'present' in declared && !declared.present) {
+      // An agent whose frontmatter neither parser reads is not reported as inheriting tools.
+      if (kind === 'agent' && frontmatter !== undefined && !declared.present) {
         // Claude Code gives an agent with no `tools` field every tool of the session, MCP tools included.
         this.findings.push(
           withCapability(

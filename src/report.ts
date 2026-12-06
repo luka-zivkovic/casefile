@@ -10,14 +10,18 @@ const SEVERITY_ORDER: Record<Severity, number> = { critical: 0, warning: 1, info
 
 /** ANSI/VT escape sequences (CSI like `ESC[31m` plus two-char `ESC X` forms). */
 const ANSI_ESCAPES = /\u001B\[[0-9;?]*[ -\/]*[@-~]|\u001B[@-_]/g;
-/**
- * Remaining C0 control chars, DEL, C1 control chars (U+009B is a one-byte CSI
- * on some terminals), and the bidirectional overrides and isolates that can
- * reorder how a line displays.
- */
+/** C0 control chars and DEL: removed from message text (newlines and tabs first collapse to a space). */
 const CONTROL_CHARS = /[\u0000-\u001F\u007F]/g;
-/** C1 controls and bidi overrides: shown as a `<U+XXXX>` marker, so two names that differ only by one stay distinct. */
-const MARKED_CHARS = /[\u0080-\u009F\u202A-\u202E\u2066-\u2069]/g;
+/**
+ * C1 controls (U+009B is a one-byte CSI on some terminals), bidirectional
+ * marks, overrides, and isolates that can reorder how a line displays, and
+ * invisible format characters (zero-width spaces and joiners, word joiners,
+ * the byte-order mark, interlinear annotation): shown as a visible
+ * `<U+XXXX>` marker, so two names that differ only by one stay distinct.
+ */
+const MARKED_CHARS = /[\u0080-\u009F\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB]/g;
+/** Every character MARKED_CHARS marks, plus C0 controls, DEL, and the line and paragraph separators. */
+const ALL_MARKED_CHARS = /[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB]/g;
 
 function marker(ch: string): string {
   return `<U+${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}>`;
@@ -31,8 +35,8 @@ function compareText(a: string, b: string): number {
  * Sanitize untrusted text (finding messages quote artifact content verbatim)
  * so it cannot forge report lines or emit terminal escape sequences:
  * newlines/tabs collapse to a single space, ANSI escapes and other C0 control
- * characters are stripped, and C1 controls and bidi overrides become a
- * visible `<U+XXXX>` marker.
+ * characters are stripped, and C1 controls, bidi controls, and invisible
+ * format characters become a visible `<U+XXXX>` marker.
  */
 export function sanitizeText(text: string): string {
   return text
@@ -42,8 +46,19 @@ export function sanitizeText(text: string): string {
     .replace(MARKED_CHARS, marker);
 }
 
+/**
+ * Mark untrusted names and commands without removing anything: every control,
+ * bidi, and invisible format character becomes a `<U+XXXX>` marker. Used for
+ * finding paths and capability manifest text, where removing a character
+ * could merge two names into one, or turn a file name into `..` or an
+ * absolute path. The result is unchanged by `sanitizeText`.
+ */
+export function markControls(text: string): string {
+  return text.replace(ALL_MARKED_CHARS, marker);
+}
+
 function sanitizeFinding(f: Finding): Finding {
-  return { ...f, message: sanitizeText(f.message), file: sanitizeText(f.file) };
+  return { ...f, message: sanitizeText(f.message), file: markControls(f.file) };
 }
 
 function sortFindings(findings: Finding[]): Finding[] {
@@ -126,8 +141,8 @@ export function buildReport(
   policy: ReportPolicy = { source: 'none', strict: false },
 ): Report {
   // Built from the findings as the checks emitted them: their capability facts are attached to those objects.
-  // Subjects and evidence come from artifact-relative text; cleaned as the findings are, so evidence matches them.
-  const capabilities = buildManifest([...findings, ...suppressed], sanitizeText);
+  // Subjects and evidence come from artifact-relative text; marked as finding paths are, so evidence matches them.
+  const capabilities = buildManifest([...findings, ...suppressed], markControls);
   const sorted = sortFindings(dedupe(findings.map(sanitizeFinding)));
   const sortedSuppressed = sortFindings(dedupe(suppressed.map(sanitizeFinding)));
   const count = (s: Severity) => sorted.filter((f) => f.severity === s).length;

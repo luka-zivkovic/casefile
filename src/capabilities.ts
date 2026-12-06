@@ -73,7 +73,7 @@ export const ORDERED_ATTRIBUTES: Readonly<Record<string, readonly string[]>> = {
  * Attributes that identify a version, a program, or the command text that
  * runs: any change is reported as changed.
  */
-export const VALUE_ATTRIBUTES: ReadonlySet<string> = new Set(['command', 'program', 'source', 'version']);
+export const VALUE_ATTRIBUTES: ReadonlySet<string> = new Set(['command', 'pattern', 'program', 'source', 'version']);
 
 /**
  * Attributes holding a count: the number of findings that support the entry,
@@ -87,7 +87,7 @@ export const COUNTED_KINDS: ReadonlySet<string> = new Set(['hook', 'persistence'
 
 /** The attributes each kind may hold; a lock entry with any other attribute is invalid. */
 export const KIND_ATTRIBUTES: Readonly<Record<CapabilityKind, ReadonlySet<string>>> = {
-  hook: new Set(['action', 'command', 'host', 'matcher', 'occurrences']),
+  hook: new Set(['action', 'command', 'host', 'matcher', 'occurrences', 'pattern']),
   server: new Set(['command', 'fetch', 'host', 'launch', 'program', 'transport']),
   shell: new Set(['action', 'breadth', 'command', 'mode', 'tools']),
   'runtime-fetch': new Set(['pin', 'source', 'version']),
@@ -371,13 +371,13 @@ const DEV_SOCKET = /\/dev\/(?:tcp|udp)\/([A-Za-z0-9.-]{1,253})\//g;
 const BARE_IPV4 = /(?<![\w.:/-]|==)(\d{1,3}(?:\.\d{1,3}){3})(?![\w.])/g;
 
 /**
- * Network facts for a line that a threat signal matched: literal URLs, a
- * `/dev/tcp/<host>/` socket, and, on the matched line itself (`bareIps`), a
- * bare IPv4 address. `serviceHost` is the capture or tunnel service host the
- * signal named. A line that names no host gives `unknown`.
+ * Network facts for a line of a unit that a threat signal matched: literal
+ * URLs, a `/dev/tcp/<host>/` socket, and a bare IPv4 address (not a version
+ * after `==`). `serviceHosts` are hosts the signal itself named, such as a
+ * capture, tunnel, or mining-pool service. A line that names no host gives
+ * `unknown`.
  */
-export function threatNetworkFacts(line: string, options: { bareIps?: boolean; serviceHost?: string } = {}): CapabilityFact[] {
-  const { bareIps = true, serviceHost: detail } = options;
+export function threatNetworkFacts(line: string, options: { serviceHosts?: readonly (string | undefined)[] } = {}): CapabilityFact[] {
   const facts = literalUrls(line).map(networkFact).filter((fact) => fact !== UNKNOWN_NETWORK);
   const hosts = new Set(facts.map((fact) => fact.subject));
   const add = (host: string, transport: UrlTarget['transport']) => {
@@ -388,27 +388,51 @@ export function threatNetworkFacts(line: string, options: { bareIps?: boolean; s
     facts.push({ kind: 'network', subject: name, attributes: { transport: LOOPBACK.test(name) ? 'local' : transport, address } });
   };
   for (const match of line.matchAll(DEV_SOCKET)) add(match[1], 'plaintext');
-  if (bareIps) {
-    for (const match of line.matchAll(BARE_IPV4)) {
-      if (match[1].split('.').every((octet) => Number(octet) <= 255)) add(match[1], 'unknown');
-    }
+  for (const match of line.matchAll(BARE_IPV4)) {
+    if (match[1].split('.').every((octet) => Number(octet) <= 255)) add(match[1], 'unknown');
   }
-  if (detail !== undefined && !detail.includes('://')) {
-    const host = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.){1,8}[A-Za-z]{2,63}$/.exec(detail.trim());
+  for (const service of options.serviceHosts ?? []) {
+    if (service === undefined || service.includes('://')) continue;
+    const host = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.){1,8}[A-Za-z]{2,63}$/.exec(service.trim());
     if (host) add(host[0], 'unknown');
   }
   return facts.length === 0 ? [UNKNOWN_NETWORK] : facts;
 }
 
-/** Hook matcher breadth: a missing, empty, or match-everything matcher fires on every event. */
-export function matcherBreadth(matcher: string | undefined): 'specific' | 'all' {
-  if (matcher === undefined) return 'all';
+/**
+ * Events with no matcher support: Claude Code ignores a `matcher` on them and
+ * the hook fires on every occurrence (CURRENT per Claude Code's hooks
+ * reference, read 2026-12-06).
+ */
+export const UNMATCHED_EVENTS: ReadonlySet<string> = new Set([
+  'UserPromptSubmit',
+  'PostToolBatch',
+  'Stop',
+  'TeammateIdle',
+  'TaskCreated',
+  'TaskCompleted',
+  'WorktreeCreate',
+  'WorktreeRemove',
+  'MessageDisplay',
+  'CwdChanged',
+]);
+
+/**
+ * Hook matcher breadth: a missing, empty, or match-everything matcher, or any
+ * matcher on an event that ignores it, fires on every event.
+ */
+export function matcherBreadth(matcher: string | undefined, event?: string): 'specific' | 'all' {
+  if (matcher === undefined || (event !== undefined && UNMATCHED_EVENTS.has(event))) return 'all';
   return matchesEveryName(matcher) ? 'all' : 'specific';
 }
 
+/** Hook attributes for where a hook fires: its breadth and, when the event reads it, the matcher text. */
+export function matcherAttributes(matcher: string | undefined, event: string): Record<string, string> {
+  const breadth = matcherBreadth(matcher, event);
+  return matcher === undefined || matcher === '' || UNMATCHED_EVENTS.has(event) ? { matcher: breadth } : { matcher: breadth, pattern: matcher };
+}
+
 const WORD_CHAR = /[A-Za-z0-9_]/;
-/** A `{n}`, `{n,}`, or `{n,m}` quantifier at the start of the text. */
-const QUANTIFIER = /^\{(\d+)(,\d*)?\}/;
 
 /**
  * Whether a matcher, read as a JavaScript regular expression tested against
@@ -428,13 +452,16 @@ function matchesEveryName(matcher: string): boolean {
     return true;
   }
   const n = matcher.length;
+  // For each index, the next `>` at or after it (-1 for none): group names end there.
+  const nextGt = new Int32Array(n + 1).fill(-1);
+  for (let i = n - 1; i >= 0; i--) nextGt[i] = matcher[i] === '>' ? i : nextGt[i + 1];
   // For a `(` or `[`, the index of its closing bracket.
   const close = new Int32Array(n);
   const open: number[] = [];
   for (let i = 0; i < n; i++) {
     const ch = matcher[i];
     if (ch === '\\') {
-      i += escapeLength(matcher, i) - 1;
+      i += escapeLength(matcher, i, nextGt) - 1;
     } else if (ch === '[') {
       // JavaScript classes: `[]` matches nothing and `[^]` matches anything; the first `]` closes.
       let j = i + 1;
@@ -458,7 +485,7 @@ function matchesEveryName(matcher: string): boolean {
     let from = start;
     for (let i = start; i <= end; i++) {
       if (i < end && matcher[i] !== '|') {
-        if (matcher[i] === '\\') i += escapeLength(matcher, i) - 1;
+        if (matcher[i] === '\\') i += escapeLength(matcher, i, nextGt) - 1;
         else if (matcher[i] === '(' || matcher[i] === '[') i = close[i];
         continue;
       }
@@ -474,7 +501,7 @@ function matchesEveryName(matcher: string): boolean {
           // `(?:…)` and `(?<name>…)` hold an expression; a lookaround matches no text of its own.
           if (matcher[a + 2] === ':') pending.push([a + 3, b - 1]);
           else if (matcher[a + 2] === '<' && matcher[a + 3] !== '=' && matcher[a + 3] !== '!') {
-            const gt = matcher.indexOf('>', a + 3);
+            const gt = nextGt[a + 3];
             if (gt === -1 || gt >= b - 1) return true;
             pending.push([gt + 1, b - 1]);
           } else return true;
@@ -483,20 +510,20 @@ function matchesEveryName(matcher: string): boolean {
         }
         continue;
       }
-      if (!needsLiteral(matcher, a, b, close)) return true;
+      if (!needsLiteral(matcher, a, b, close, nextGt)) return true;
     }
   }
   return false;
 }
 
 /** Characters an escape sequence at `i` spans; the sequence never counts as a literal. */
-function escapeLength(matcher: string, i: number): number {
+function escapeLength(matcher: string, i: number, nextGt: Int32Array): number {
   const next = matcher[i + 1];
   if (next === undefined) return 1;
   if (next === 'k' && matcher[i + 2] === '<') {
-    // A group name is short; the search stops after 64 characters so `\k<\k<…` stays linear.
-    const gt = matcher.slice(i + 3, i + 3 + 64).indexOf('>');
-    return gt === -1 ? 2 : gt + 4;
+    // `\k<name>` spans to the next `>`, looked up in the precomputed table so the reader stays linear.
+    const gt = i + 3 <= matcher.length ? nextGt[i + 3] : -1;
+    return gt === -1 ? 2 : gt - i + 1;
   }
   if (next === 'x' && /^[0-9A-Fa-f]{2}$/.test(matcher.slice(i + 2, i + 4))) return 4;
   if (next === 'u' && /^[0-9A-Fa-f]{4}$/.test(matcher.slice(i + 2, i + 6))) return 6;
@@ -509,12 +536,35 @@ function escapeLength(matcher: string, i: number): number {
   return 2;
 }
 
+/**
+ * The `{n}`, `{n,}`, or `{n,m}` quantifier at `i` before `end`: its length and
+ * whether its minimum is zero. Digits are read without a limit, so a long
+ * `{000…0}` is still read as optional; each brace's digits are read at most
+ * twice, so the reader stays linear.
+ */
+function quantifierAt(matcher: string, i: number, end: number): { length: number; optional: boolean } | undefined {
+  if (matcher[i] !== '{') return undefined;
+  let j = i + 1;
+  let optional = true;
+  while (j < end && matcher[j] >= '0' && matcher[j] <= '9') {
+    if (matcher[j] !== '0') optional = false;
+    j++;
+  }
+  if (j === i + 1) return undefined;
+  if (matcher[j] === ',') {
+    j++;
+    while (j < end && matcher[j] >= '0' && matcher[j] <= '9') j++;
+  }
+  if (j >= end || matcher[j] !== '}') return undefined;
+  return { length: j - i + 1, optional };
+}
+
 /** Whether [a, b) needs a literal word character outside any group, class, escape, or quantifier. */
-function needsLiteral(matcher: string, a: number, b: number, close: Int32Array): boolean {
+function needsLiteral(matcher: string, a: number, b: number, close: Int32Array, nextGt: Int32Array): boolean {
   for (let i = a; i < b; i++) {
     const ch = matcher[i];
     if (ch === '\\') {
-      i += escapeLength(matcher, i) - 1;
+      i += escapeLength(matcher, i, nextGt) - 1;
       continue;
     }
     if (ch === '(' || ch === '[') {
@@ -523,17 +573,14 @@ function needsLiteral(matcher: string, a: number, b: number, close: Int32Array):
     }
     if (ch === '{') {
       // A quantifier's digits are not literals; a brace that is not a quantifier is a literal `{`.
-      const q = QUANTIFIER.exec(matcher.slice(i, Math.min(b, i + 40)));
-      if (q) i += q[0].length - 1;
+      const q = quantifierAt(matcher, i, b);
+      if (q) i += q.length - 1;
       continue;
     }
     if (!WORD_CHAR.test(ch)) continue;
     const next = matcher[i + 1];
     if (next === '?' || next === '*') continue;
-    if (next === '{') {
-      const q = QUANTIFIER.exec(matcher.slice(i + 1, Math.min(b, i + 41)));
-      if (q && Number(q[1]) === 0) continue;
-    }
+    if (next === '{' && quantifierAt(matcher, i + 1, b)?.optional) continue;
     return true;
   }
   return false;

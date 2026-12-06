@@ -14,7 +14,7 @@ import {
   type CapabilityEntry,
   type CapabilityEvidence,
 } from './capabilities.js';
-import { canonicalReportContent, canonicalizeFinding, sanitizeText } from './report.js';
+import { canonicalReportContent, canonicalizeFinding, markControls } from './report.js';
 import { INCOMPLETE_ANALYSIS_RULES, scanArtifact } from './scan.js';
 import type { ArtifactType, Finding, Report, ReportPolicy, Severity } from './types.js';
 
@@ -215,10 +215,20 @@ export function createLock(report: Report): CasefileLock {
     },
     reportIdentity: { algorithm: 'sha256', digest: report.identity.digest },
   };
-  return {
+  const lock: CasefileLock = {
     ...withoutDigest,
     digest: { algorithm: 'sha256', digest: sha256(canonicalLockContent(withoutDigest)) },
   };
+  // Casefile never writes a lock that its own validation, and so `verify`, would refuse.
+  try {
+    validateLock(JSON.parse(JSON.stringify(lock)));
+  } catch (error) {
+    if (error instanceof LockValidationError) {
+      throw new LockValidationError(`Casefile built a lock it cannot read back (${error.message}); this is a Casefile bug`);
+    }
+    throw error;
+  }
+  return lock;
 }
 
 export function createArtifactLock(inputPath: string, options: LockScanOptions = {}): CasefileLock {
@@ -268,7 +278,8 @@ function parseFinding(value: unknown, label: string): Finding {
     throw new LockValidationError(`${label}.severity is invalid`);
   }
   const file = requireString(finding.file, `${label}.file`);
-  if (path.posix.isAbsolute(file) || path.win32.isAbsolute(file)) {
+  // Casefile writes artifact paths joined with `/`; `\` and `C:` are part of a file name there.
+  if (path.posix.isAbsolute(file)) {
     throw new LockValidationError(`${label}.file must be relative to the artifact`);
   }
   const parsed: Finding = {
@@ -297,8 +308,8 @@ function parseEvidence(value: unknown, label: string): CapabilityEvidence {
   const evidence = requireRecord(value, label);
   requireKeys(evidence, ['ruleId', 'file'], ['line'], label);
   const file = requireString(evidence.file, `${label}.file`);
-  // Casefile writes artifact paths with `/`; on Linux `\` is part of a file name.
-  if (path.posix.isAbsolute(file) || path.win32.isAbsolute(file) || file.split('/').includes('..')) {
+  // Casefile writes artifact paths joined with `/`; `\` and `C:` are part of a file name there.
+  if (path.posix.isAbsolute(file) || file.split('/').includes('..')) {
     throw new LockValidationError(`${label}.file must be relative to the artifact and stay inside it`);
   }
   const parsed: CapabilityEvidence = { ruleId: requireString(evidence.ruleId, `${label}.ruleId`), file };
@@ -314,7 +325,7 @@ function parseEvidence(value: unknown, label: string): CapabilityEvidence {
 /** Manifest text as Casefile writes it: sanitized, and no longer than a clipped text. */
 function requireCleanText(value: unknown, label: string): string {
   const text = requireString(value, label);
-  if (sanitizeText(text) !== text) throw new LockValidationError(`${label} holds control characters`);
+  if (markControls(text) !== text) throw new LockValidationError(`${label} holds control characters`);
   if (text.length > MAX_STORED_TEXT) throw new LockValidationError(`${label} is longer than ${MAX_STORED_TEXT} characters`);
   return text;
 }

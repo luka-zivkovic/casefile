@@ -33,12 +33,19 @@ All notable changes to Casefile are recorded here.
   lock Casefile writes for the fixtures and benchmark cases validates.
 - Long hook matchers, tool grants, and permission rules are read in linear
   time (a padded `allowed-tools: Bash(` line took seconds before).
-- Error messages are sanitized like report text, and sanitizing shows C1
-  control characters and bidirectional overrides as a `<U+XXXX>` marker, so
-  two file names that differ only by one stay apart.
-- A quoted frontmatter key (`"tools": Bash`, also with escapes) is read as
-  the key it names; a tool grant in YAML Casefile does not read is
-  `scan/manifest-unparseable`, not an inherited grant.
+- Error messages are sanitized like report text. C1 controls, bidirectional
+  controls, and invisible format characters are shown as a `<U+XXXX>`
+  marker; file paths and manifest text mark every control character instead
+  of removing it, so two file names that differ only by one stay apart, and
+  `casefile lock` checks that the lock it writes reads back.
+- Tool grants are read with the YAML subset reader as well as the tolerant
+  parser (a quoted key with escapes, a comment, a continued value); a grant
+  in YAML Casefile does not read is `scan/manifest-unparseable`, not an
+  inherited grant.
+- Hooks record their matcher text (`pattern`, reported as changed), and a
+  matcher on an event that ignores matchers reads as `all`. Hosts on any code
+  line of a unit with a host-contacting signal, including bare IPv4
+  addresses, and mining-pool hosts are `network` entries.
 - New `capability/agent-inherits-tools` (info): an agent with no `tools`
   field gets every tool of the session, MCP tools included.
 

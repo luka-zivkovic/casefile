@@ -2463,13 +2463,14 @@ export function detectThreats(text: string, relFile: string, context: string, la
       const hosts = new Map<string, CapabilityFact>();
       for (const l of behavior) {
         if (hosts.size > MAX_SUBJECTS_PER_FINDING) break;
-        if (!l.text.includes('://') && !l.text.includes('/dev/')) continue;
-        for (const fact of threatNetworkFacts(l.text, { bareIps: false })) if (fact.subject !== 'unknown' && !hosts.has(fact.subject)) hosts.set(fact.subject, fact);
+        if (!l.text.includes('://') && !l.text.includes('/dev/') && !DOTTED_QUAD.test(l.text)) continue;
+        for (const fact of threatNetworkFacts(l.text)) if (fact.subject !== 'unknown' && !hosts.has(fact.subject)) hosts.set(fact.subject, fact);
       }
       unitHosts = [...hosts.values()];
     }
-    // Only a capture or tunnel signal names a host in its detail; other details name files.
-    return [...threatNetworkFacts(line, { serviceHost: SERVICE_SIGNALS.has(ruleId) ? detail : undefined }), ...unitHosts];
+    // Only a capture, tunnel, or mining signal names a host in its detail; other details name files.
+    const services = !SERVICE_SIGNALS.has(ruleId) ? [] : ruleId === 'capability/crypto-miner' ? [detail, ...minerHosts(line)] : [detail];
+    return [...threatNetworkFacts(line, { serviceHosts: services }), ...unitHosts];
   };
   for (const hit of hits) {
     const downgraded = hit.signatureOnly || options.mention === true || options.example === true;
@@ -2503,8 +2504,19 @@ export function detectThreats(text: string, relFile: string, context: string, la
   return findings;
 }
 
-/** Signals whose detail is the capture or tunnel service host they matched. */
-const SERVICE_SIGNALS = new Set(['capability/drop-endpoint', 'capability/tunnel-connection', 'capability/tunnel-endpoint']);
+/** Signals whose detail can be the capture, tunnel, or mining-pool host they matched. */
+const SERVICE_SIGNALS = new Set(['capability/drop-endpoint', 'capability/tunnel-connection', 'capability/tunnel-endpoint', 'capability/crypto-miner']);
+
+const DOTTED_QUAD = /\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/;
+/** Mining-pool hosts on a line: a `stratum+…://` host or a known pool domain. */
+const MINER_HOST =
+  /stratum\+(?:tcp|ssl|tls):\/\/([A-Za-z0-9.-]{1,253})|\b((?:[A-Za-z0-9-]{1,63}\.)?(?:minexmr|supportxmr|moneroocean|nanopool|2miners|f2pool|hashvault|herominers|unmineable|nicehash)\.(?:com|org|net|stream|pro))\b/gi;
+
+function minerHosts(line: string): string[] {
+  const out: string[] = [];
+  for (const match of line.matchAll(MINER_HOST)) if (out.length < 16) out.push(match[1] ?? match[2]);
+  return out;
+}
 
 /** Signals that contact a host: their hit line's hosts become `network` entries. */
 const NETWORK_SIGNALS = new Set([
