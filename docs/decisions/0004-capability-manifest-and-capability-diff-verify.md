@@ -482,6 +482,40 @@ Ruby and Perl `system "…"` without parentheses, reported by the same
 review as older behavior, now counts as a call that runs the download.
 Over 3,667 corpus artifacts these fixes change no finding and no entry.
 
+A ninth independent review reproduced four regressions of those fixes and
+six older fail-narrow readings, fixed in the commit that follows it:
+
+- A text span anchored at the last `curl` or `wget` of a long match could
+  run past the end of its string and cover an assignment after it; and
+  `Curl` or `WGET` in a name moved the anchor although the line rules
+  match only lower case. A span now ends at the latest where the string
+  it starts in closes, and the anchor is case-sensitive.
+- The Ruby and Perl `system "…"` reading matched prose (`operating system
+  '%s'`, a comment `system "out of the box"`) and made a printed install
+  hint critical. It now applies only in a Ruby or Perl file (by extension
+  or shebang), at the start of a statement, after an assignment or an opening bracket, or
+  after a condition keyword.
+- Sixteen dotted user names, or nine pool URLs with dotted workers, filled
+  the per-line host limit and pushed the pool out. User names, passwords,
+  and malformed names no longer count, the signal's own hosts come first,
+  and the limit is the per-finding subject limit plus one, so a cut shows
+  as `capability-limit`. A host the signal names keeps the transport of
+  its URL on the same line.
+- Older readings it found: a pool written with no scheme
+  (`-o pool.evil.org:3333`) was not read, nor a pool name of more than
+  nine labels or with an IDN top-level domain; `::45.9.148.21:` and
+  `-x45.9.148.21` were read as an IPv6 part and a version; and
+  `root@45.9.148.21` on a line that also ran `npx` was read as a package
+  version. A pool after a miner's `-o` or `--url` or a config's `"url":`
+  is read when it has a port; names may have 16 labels and an `xn--`
+  top-level domain; `::` must be followed by a hex group to start an IPv6
+  part; a one-letter flag glued to an address keeps it; and `name@` is
+  never read as a version, since npm versions have three parts.
+
+Over the same 3,667 corpus artifacts these fixes change no finding and no
+entry, compared with the previous commit; the repository's tests pin each
+reproduced case.
+
 Known limits that remain:
 
 - Subjects name files, so a rename reads as one entry removed and another
@@ -507,10 +541,22 @@ Known limits that remain:
   `LD_PRELOAD`), are not read.
 - An address-shaped number with no version marker before it (`build
   10.0.1.5`, an OID, a four-part version after a flag such as
-  `./install -v 1.2.3.4`) is read as an address, and so is one after `@`
-  on a line that does not run a JavaScript package manager. A flag cannot
-  tell a version (`-v 1.2.3.4`) from a verbose host (`nc -v 45.9.148.21`),
-  so it is read as the host.
+  `./install -v 1.2.3.4`) is read as an address, and so is one after `@`,
+  also in a package manager's command (`npm i pkg@1.0.0.0` is not a valid
+  npm version). A flag cannot tell a version (`-v 1.2.3.4`) from a verbose
+  host (`nc -v 45.9.148.21`), so it is read as the host.
+- The other way round, an address after a version marker the author
+  chose (`APP_VERSION=`, `VER=`, `v=`, `--version`, `<version>`) is read
+  as a version and left out, so a host can be named to look like one.
+  Reading those as hosts would list every four-part version in a build
+  script.
+- A pool written with no scheme is read only after a miner's `-o` or
+  `--url` or a config's `"url":`, and only with a port: `-o pool.evil.org`
+  cannot be told from an output file. A known pool domain is read with or
+  without a port.
+- Ruby and Perl `system "…"` without parentheses in other positions (an
+  array element, a hash value, a method argument without brackets) is not
+  read as a call, so a download string there can still read as text.
 - A four-part version after `>` (`pkg>1.0.0.0`, which reads like a tag), a
   container tag (`app:1.2.3.4`), or a Maven coordinate is listed as an
   address.

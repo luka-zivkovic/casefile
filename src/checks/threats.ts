@@ -18,7 +18,7 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { literalUrls, MAX_SUBJECTS_PER_FINDING, networkFact, threatNetworkFacts, withCapability, type CapabilityFact } from '../capabilities.js';
+import { isServiceHost, literalUrls, MAX_SUBJECTS_PER_FINDING, networkFact, threatNetworkFacts, withCapability, type CapabilityFact } from '../capabilities.js';
 import type { Finding, Severity } from '../types.js';
 import { isBinaryFile } from '../walk.js';
 import type { ScriptLanguage } from './capability.js';
@@ -2463,7 +2463,7 @@ export function detectThreats(text: string, relFile: string, context: string, la
       const hosts = new Map<string, CapabilityFact>();
       for (const l of behavior) {
         if (hosts.size > MAX_SUBJECTS_PER_FINDING) break;
-        if (!l.text.includes('://') && !l.text.includes('/dev/') && !DOTTED_QUAD.test(l.text) && !MINER_POOL.test(l.text)) continue;
+        if (!l.text.includes('://') && !l.text.includes('/dev/') && !DOTTED_QUAD.test(l.text) && !MINER_POOL.test(l.text) && !POOL_OPTION.test(l.text)) continue;
         for (const fact of threatNetworkFacts(l.text, { serviceHosts: minerHosts(l.text) })) {
           if (fact.subject !== 'unknown' && !hosts.has(fact.subject)) hosts.set(fact.subject, fact);
         }
@@ -2523,7 +2523,13 @@ const POOL_ADDRESS = /([A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,15})\.?(?![A
 /** Per stratum URL: `@` signs tried, and how far they are looked for. */
 const MAX_CREDENTIAL_ATS = 16;
 const CREDENTIAL_WINDOW = 1024;
-const MAX_POOL_HOSTS = 16;
+/** One past the per-finding limit, so a cut shows as `capability-limit` rather than a silent drop. */
+const MAX_POOL_HOSTS = MAX_SUBJECTS_PER_FINDING + 1;
+/** A pool written with no scheme, as a miner's `-o` / `--url` option or a config's `"url"` (xmrig's documented forms). */
+const POOL_OPTION = /(?:^|[\s"'])(?:-o|--url)(?:\s+|=)["']?(?=[A-Za-z0-9])|"url"\s*:\s*"(?=[A-Za-z0-9])/;
+const POOL_OPTIONS = new RegExp(POOL_OPTION.source, 'g');
+/** A name or address with a port: what a pool option holds (`-o out.bin` names no pool). */
+const POOL_WITH_PORT = /([A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,15})\.?:\d{1,5}(?!\d)/y;
 
 /** The pool hosts on a miner signal's line, with the pool it named unless a host on the line is under it. */
 function poolHosts(line: string, detail: string | undefined): Array<string | undefined> {
@@ -2537,17 +2543,25 @@ function poolHosts(line: string, detail: string | undefined): Array<string | und
  * `stratum+…://` URL, the dotted name right after `://` (the pool, or a user
  * name such as `wallet.rig` in `wallet.rig:x@pool…`), and the dotted name
  * after each `@` up to the next space or the next stratum URL (the pool after
- * credentials, or a password such as `rig@mail.example.com`). A known pool
- * domain, with its subdomains, is a pool host anywhere. A user name or
- * password can so be listed as a host; a pool is not dropped.
+ * credentials, or a password such as `rig@mail.example.com`). A pool
+ * written with no scheme, after `-o` or `--url` or as a config's `"url"`, is
+ * read when a port follows it. A known pool domain, with its subdomains, is
+ * a pool host anywhere. A user name or password can so be listed as a host;
+ * a pool is not dropped, and a cut past the per-finding limit shows.
  */
 function minerHosts(line: string): string[] {
   const out: string[] = [];
   const add = (host: string) => {
-    // A fully qualified name may end in a dot (`pool.example.org.`).
+    // A fully qualified name may end in a dot (`pool.example.org.`). A name that is no host shape uses no room.
     const name = host.replace(/\.+$/, '');
-    if (out.length < MAX_POOL_HOSTS && !out.includes(name)) out.push(name);
+    if (out.length < MAX_POOL_HOSTS && isServiceHost(name) && !out.includes(name)) out.push(name);
   };
+  for (const match of line.matchAll(POOL_OPTIONS)) {
+    if (out.length >= MAX_POOL_HOSTS) break;
+    POOL_WITH_PORT.lastIndex = match.index + match[0].length;
+    const found = POOL_WITH_PORT.exec(line);
+    if (found !== null) add(found[1]);
+  }
   const urls = [...line.matchAll(STRATUM_URL)];
   for (let u = 0; u < urls.length && out.length < MAX_POOL_HOSTS; u++) {
     const start = urls[u].index + urls[u][0].length;

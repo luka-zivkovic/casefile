@@ -355,7 +355,7 @@ export function literalUrls(line: string): string[] {
   // `$` ends a URL too: in shell and templates it starts a variable, so the rest is not literal.
   for (const match of line.matchAll(/\b(?:https?|wss?|ftps?):\/\/[^\s"'`<>()[\]{}\\|$]{1,300}/gi)) {
     out.push(match[0].replace(/[.,;:!?]+$/, ''));
-    if (out.length >= 16) break;
+    if (out.length > MAX_SUBJECTS_PER_FINDING) break;
   }
   return out;
 }
@@ -366,7 +366,7 @@ export function lineNetworkFacts(line: string): CapabilityFact[] {
   // A host written with no scheme (`curl 203.0.113.9:8080/x`) is still a host when it is an address.
   const hosts = new Set(facts.map((fact) => fact.subject));
   for (const address of bareIpv4s(line)) {
-    if (hosts.has(address) || hosts.size >= 16) continue;
+    if (hosts.has(address) || hosts.size > MAX_SUBJECTS_PER_FINDING) continue;
     hosts.add(address);
     facts.push(addressFact(address));
   }
@@ -377,53 +377,27 @@ const DEV_SOCKET = /\/dev\/(?:tcp|udp)\/([A-Za-z0-9.-]{1,253})\//g;
 /**
  * A bare IPv4 address that is not a version. Where the text around it is
  * ambiguous the address is kept: a host lost hides more than a version
- * listed. Left out: an address right after a word character, `.`, `/`, `-`,
- * `^`, `~`, or `!`; inside an IPv6 address (`::ffff:10.1.2.3`); after an
+ * listed. Left out: an address right after a word character (but not a
+ * one-letter flag glued to it, `-x45.9.148.21:8080`), `.`, `/`, `-`, `^`,
+ * `~`, or `!`; inside an IPv6 address with a group after `::`
+ * (`::ffff:10.1.2.3`, not `--connect-to ::45.9.148.21:`); after an
  * operator (`==`, `>=`, `~=`, `!=`) or a name and `<` (`pkg<2.0.0.0`); after
- * `v` as a whole word, `ver` as a whole name part, or a name that ends in
- * `version`, in an assignment, key, or tag (`APP_VER=`, `?v=`,
+ * `v` as a whole word, or `ver` or `version` as a whole name part, in an
+ * assignment, key, or tag (`APP_VER=`, `?v=`,
  * `NODE_VERSION="`, `"version": "`, `<version>`; not `C2_V=`, `C2_SERVER = "`,
- * or `resolver:`); after the word `version`, not a variable (`version
+ * `DIVERSION=`, or `resolver:`); after the word `version`, not a variable (`version
  * "1.2.3.4"`, `MyTool Version 1.2.3.4`; not `$VERSION 1.2.3.4`); and after a
  * flag that names a version (`--version`, `--node-version`,
- * `-RequiredVersion`; not `--c2-conversion`). After a user (`root@…`), a flag
- * such as `-v`, a protocol or port (`TCP4:`, `8080:`), or any tag it is a
- * host.
+ * `-RequiredVersion`; not `--c2-conversion`). After a user or package name
+ * (`root@…`, also `npm i pkg@1.2.3.4`: a four-part version is not an npm
+ * version), a flag such as `-v`, a protocol or port (`TCP4:`, `8080:`), or
+ * any tag it is a host.
  * Separators are bounded so every position is checked in constant time.
  */
 const BARE_IPV4 =
-  /(?<![\w.\/^~!-]|::(?:[\da-f]{1,4}:){0,5}|(?:[\da-f]{1,4}:){6}|[=<>~!]=|\w<|(?<!\w)v[=:]["']?|(?<![a-z])ver[_"']{0,3}\s{0,3}[=:>]\s{0,3}["']?|version[_"']{0,3}\s{0,3}[=:>]\s{0,3}["']?|(?<![\w$%{])version\s{1,3}["']?|-(?:required|minimum|maximum)?version\s{1,3}["']?)(\d{1,3}(?:\.\d{1,3}){3})(?![\w.])/gi;
-/** A JavaScript package manager word: in its own command, `name@1.2.3.4` is a version, not a user at a host. */
-const PACKAGE_MANAGER = /(?:^|[\s;&|("'`])(?:npm|npx|pnpm|yarn|bunx?)\s/g;
-/** What ends a command on a line. */
-const COMMAND_BREAK = /[;&|]/g;
-/** At most this many distinct addresses are read from one line; facts keep 16. */
-const MAX_LINE_ADDRESSES = 64;
-
-/** The last value in sorted `starts` below `at`, or -1. */
-function lastBefore(starts: readonly number[], at: number): number {
-  let low = 0;
-  let high = starts.length;
-  while (low < high) {
-    const mid = (low + high) >> 1;
-    if (starts[mid] < at) low = mid + 1;
-    else high = mid;
-  }
-  return low === 0 ? -1 : starts[low - 1];
-}
-
-/**
- * Whether `name@1.2.3.4` at `at` is a package version: a package manager word
- * comes earlier in the same command (no `;`, `&`, or `|` between), and no
- * path or port follows (`npm config set registry http://u@45.9.148.21/` is a
- * host). `ssh root@45.9.148.21 "npm i"` and `echo "npm"; ssh root@45.9.148.21`
- * keep the host.
- */
-function isPackageVersion(line: string, at: number, length: number, managers: readonly number[], breaks: readonly number[]): boolean {
-  if (/[\/:]/.test(line[at + length] ?? '')) return false;
-  const manager = lastBefore(managers, at);
-  return manager !== -1 && manager > lastBefore(breaks, at);
-}
+  /(?<![.\/^~!-]|(?<!(?:^|\s)-)\w|::(?:[\da-f]{1,4}:){1,5}|(?:[\da-f]{1,4}:){6}|[=<>~!]=|\w<|(?<!\w)v[=:]["']?|(?<![a-z])ver[_"']{0,3}\s{0,3}[=:>]\s{0,3}["']?|(?<![a-z])version[_"']{0,3}\s{0,3}[=:>]\s{0,3}["']?|(?<![\w$%{])version\s{1,3}["']?|-(?:required|minimum|maximum)?version\s{1,3}["']?)(\d{1,3}(?:\.\d{1,3}){3})(?![\w.])/gi;
+/** Distinct addresses read from one line: one past the per-finding limit, so a cut shows as `capability-limit`. */
+const MAX_LINE_ADDRESSES = MAX_SUBJECTS_PER_FINDING + 1;
 
 /**
  * The bare IPv4 addresses on a line that are not versions or ranges, every
@@ -435,15 +409,8 @@ function isPackageVersion(line: string, at: number, length: number, managers: re
  */
 function bareIpv4s(line: string): string[] {
   const out = new Set<string>();
-  let managers: number[] | undefined;
-  let breaks: number[] | undefined;
   for (const match of line.matchAll(BARE_IPV4)) {
     if (out.size === MAX_LINE_ADDRESSES) break;
-    if (line[match.index - 1] === '@') {
-      managers ??= [...line.matchAll(PACKAGE_MANAGER)].map((m) => m.index + m[0].search(/[a-z]/i));
-      breaks ??= [...line.matchAll(COMMAND_BREAK)].map((m) => m.index);
-      if (isPackageVersion(line, match.index, match[1].length, managers, breaks)) continue;
-    }
     const octets = match[1].split('.').map(Number);
     if (!octets.every((octet) => octet <= 255)) continue;
     const after = match.index + match[1].length;
@@ -468,24 +435,49 @@ function addressFact(address: string): CapabilityFact {
  * capture, tunnel, or mining-pool service. A line that names no host gives
  * `unknown`.
  */
+/**
+ * Whether a capture, tunnel, or pool name is a host: an IPv4 address, or a
+ * dotted name of up to 16 labels whose last label is letters or an IDN
+ * (`xn--…`).
+ */
+export function isServiceHost(name: string): boolean {
+  if (IPV4.test(name)) return name.split('.').every((octet) => Number(octet) <= 255);
+  return /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.){1,15}(?:[A-Za-z]{2,63}|xn--[A-Za-z0-9-]{1,59})$/.test(name);
+}
+
 export function threatNetworkFacts(line: string, options: { serviceHosts?: readonly (string | undefined)[] } = {}): CapabilityFact[] {
-  const facts = literalUrls(line).map(networkFact).filter((fact) => fact !== UNKNOWN_NETWORK);
-  const hosts = new Set(facts.map((fact) => fact.subject));
+  const facts: CapabilityFact[] = [];
+  const hosts = new Set<string>();
+  // One past the per-finding limit, so a cut shows as `capability-limit` rather than a silent drop.
+  const full = () => hosts.size > MAX_SUBJECTS_PER_FINDING;
   const add = (host: string, transport: UrlTarget['transport']) => {
     const name = host.toLowerCase();
-    if (hosts.has(name) || hosts.size >= 16) return;
+    if (hosts.has(name) || full()) return;
     hosts.add(name);
     const address = IPV4.test(name) ? 'ip' : 'name';
     facts.push({ kind: 'network', subject: name, attributes: { transport: LOOPBACK.test(name) ? 'local' : transport, address } });
   };
-  for (const match of line.matchAll(DEV_SOCKET)) add(match[1], 'plaintext');
-  for (const address of bareIpv4s(line)) add(address, 'unknown');
+  const urlFacts = literalUrls(line).map(networkFact).filter((fact) => fact !== UNKNOWN_NETWORK);
+  const push = (fact: CapabilityFact) => {
+    if (hosts.has(fact.subject) || full()) return;
+    hosts.add(fact.subject);
+    facts.push(fact);
+  };
+  const sockets = new Set([...line.matchAll(DEV_SOCKET)].map((match) => match[1].toLowerCase()));
+  // The services a signal named come first, so a long line cannot push them out; a URL or
+  // socket for the same host on the line still gives it its transport.
   for (const service of options.serviceHosts ?? []) {
     if (service === undefined || service.includes('://')) continue;
     const name = service.trim();
-    if (IPV4.test(name) && name.split('.').every((octet) => Number(octet) <= 255)) add(name, 'unknown');
-    else if (/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.){1,8}[A-Za-z]{2,63}$/.test(name)) add(name, 'unknown');
+    if (!isServiceHost(name)) continue;
+    const lower = name.toLowerCase();
+    const viaUrl = urlFacts.find((fact) => fact.subject === lower);
+    if (viaUrl !== undefined) push(viaUrl);
+    else add(name, sockets.has(lower) ? 'plaintext' : 'unknown');
   }
+  for (const fact of urlFacts) push(fact);
+  for (const host of sockets) add(host, 'plaintext');
+  for (const address of bareIpv4s(line)) add(address, 'unknown');
   return facts.length === 0 ? [UNKNOWN_NETWORK] : facts;
 }
 

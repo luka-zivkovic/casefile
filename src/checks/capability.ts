@@ -6,7 +6,7 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { lineNetworkFacts, toolNames, withCapability, type CapabilityFact } from '../capabilities.js';
+import { lineNetworkFacts, MAX_SUBJECTS_PER_FINDING, toolNames, withCapability, type CapabilityFact } from '../capabilities.js';
 import { parseFrontmatter } from '../frontmatter.js';
 import { frontmatterValue } from '../yaml-subset.js';
 import type { Finding } from '../types.js';
@@ -147,13 +147,19 @@ const SLASH_COMMENT_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts']);
 
 /**
  * A call that can execute a shell command from JavaScript, TypeScript,
- * Python, Ruby, or Perl source: a process call (with or without parentheses,
- * as Ruby and Perl write `system "…"`), Ruby `%x(...)`, or Perl
+ * Python, Ruby, or Perl source: a process call, Ruby `%x(...)`, or Perl
  * `qx(...)`. Without one on the line or the lines around it, shell download
  * syntax in such a file is text (a test string, a message, documentation).
  */
 const EXEC_SINK =
-  /\b(eval|exec\w*|spawn\w*|system|popen|Popen|check_output|check_call|call|run|shell_exec|passthru)\s*\(|\b(?:system|exec)\s+["'`]|child_process|subprocess|os\.system|shell\s*=\s*True|\bqx\s*[({[\/|!'"]|%x[({[]|\bIO\.popen\b|\bOpen3\b/;
+  /\b(eval|exec\w*|spawn\w*|system|popen|Popen|check_output|check_call|call|run|shell_exec|passthru)\s*\(|child_process|subprocess|os\.system|shell\s*=\s*True|\bqx\s*[({[\/|!'"]|%x[({[]|\bIO\.popen\b|\bOpen3\b/;
+/**
+ * Ruby and Perl `system "…"` or `exec "…"` without parentheses, where a
+ * statement starts (a line, `;`, a brace, `(`, `=`, `&&`, `||`, or a keyword
+ * such as `do` or `unless`): read only in Ruby and Perl, so prose such as
+ * `"operating system '%s'"` is no call.
+ */
+const RUBY_PERL_CALL = /(?:^|[;{}(=]|&&|\|\||\b(?:do|then|else|and|or|not|unless|if|return)\b)\s*(?:system|exec)\s+["'`]/;
 /** Ruby and Perl backticks run their contents as a shell command. */
 const BACKTICK_COMMAND = /`[^`]*\b(?:curl|wget)\b[^`]*`/;
 /** Lines before and after a match where the call that runs it may sit (a command built on one line, run on the next). */
@@ -178,7 +184,7 @@ function secretNames(line: string): string[] {
   const names = new Set<string>();
   for (const m of line.matchAll(SECRET_SHELL_VARIABLE)) names.add(m[1]);
   for (const m of line.matchAll(SECRET_ENV_API)) names.add(m[1]);
-  return [...names].slice(0, 16);
+  return [...names].slice(0, MAX_SUBJECTS_PER_FINDING + 1);
 }
 
 /** Path class a line writes to outside the artifact: the home directory or another absolute path. */
@@ -267,8 +273,12 @@ function textLine(line: string): TextLine {
   return { strings: quotedStrings(line), calls };
 }
 
-/** The download's own word in a match: its last `curl` or `wget`, or the match start (`eval(fetch(…))`). */
-const DOWNLOAD_WORD = /\b(?:curl|wget)\b/gi;
+/**
+ * The download's own word in a match: its last `curl` or `wget`, or the
+ * match start (`eval(fetch(…))`). Case matters, as in the line rules: a
+ * `Curl` identifier is not a download.
+ */
+const DOWNLOAD_WORD = /\b(?:curl|wget)\b/g;
 function downloadAnchor(line: string, start: number, end: number): number {
   let anchor = start;
   DOWNLOAD_WORD.lastIndex = start;
@@ -309,13 +319,13 @@ function downloadSpans(rule: LineRule, line: string, text: TextLine): Array<[num
 function textSpan(line: string, text: TextLine, start: number, end: number): [number, number] {
   const anchor = downloadAnchor(line, start, end);
   const open = text.strings.around[anchor];
-  if (open !== -1) {
-    const close = text.strings.endOf.get(open) ?? line.length;
-    if (nextCall(text.calls, open, anchor) === anchor && nextCall(text.calls, anchor + 1, close) === close) return [open, close];
-  }
-  let stop = nextCall(text.calls, anchor + 1, end);
-  if (stop === end) {
-    const limit = nextCall(text.calls, end, Math.min(line.length, end + 200));
+  // A download inside a string ends with that string, however far its match runs (`"… curl URL", x || node`).
+  const close = open === -1 ? line.length : text.strings.endOf.get(open) ?? line.length;
+  if (open !== -1 && nextCall(text.calls, open, anchor) === anchor && nextCall(text.calls, anchor + 1, close) === close) return [open, close];
+  const last = Math.min(end, close);
+  let stop = nextCall(text.calls, anchor + 1, last);
+  if (stop === last && last === end) {
+    const limit = nextCall(text.calls, end, Math.min(close, end + 200));
     while (stop < limit && !/[;|&)"'`]/.test(line[stop])) stop++;
   }
   return [anchor, stop];
@@ -381,7 +391,9 @@ export function scanText(
         language !== 'shell' &&
         SHELL_DOWNLOAD_RULES.has(rule.ruleId) &&
         !(dialect !== undefined && BACKTICK_COMMAND.test(current)) &&
-        !lines.slice(Math.max(0, i - EXEC_WINDOW_BEFORE), i + EXEC_WINDOW_AFTER + 1).some((l) => EXEC_SINK.test(l));
+        !lines
+          .slice(Math.max(0, i - EXEC_WINDOW_BEFORE), i + EXEC_WINDOW_AFTER + 1)
+          .some((l) => EXEC_SINK.test(l) || (dialect !== undefined && RUBY_PERL_CALL.test(l)));
       if (textOnly) {
         textHere = true;
         text ??= textLine(current);

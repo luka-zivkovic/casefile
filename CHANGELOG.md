@@ -57,21 +57,27 @@ All notable changes to Casefile are recorded here.
   octal escapes such as `\011` are read as JavaScript reads them. Hosts on
   any code line of a unit with a host-contacting signal, including bare
   IPv4 addresses (kept where the text around them is ambiguous: after a
-  user, a flag, a protocol or port, a variable, or any tag; not version
-  numbers, IPv6 parts, or the start of a range) and mining-pool hosts (read
-  wide: the name after `stratum+…://` and after each `@` in its
-  credentials, with subdomains, or as an address), are `network` entries,
-  and so is a bare address on a download or network-call line.
+  user, `pkg@1.2.3.4` after `npm` included, a flag, a protocol or port, a
+  variable, or any tag; not version numbers, IPv6 parts, or the start of a
+  range) and mining-pool hosts (read wide: the name after `stratum+…://`
+  and after each `@` in its credentials, with subdomains, or as an
+  address; a name with a port after a miner's `-o` or `--url` or a
+  config's `"url":`), are `network` entries, and so is a bare address on a
+  download or network-call line. A host a signal names is listed before
+  the line's other hosts, with the transport of its URL, and user names,
+  passwords, and malformed names do not count toward the limit.
 - A download that reads as text (no exec call nearby) no longer takes the
   place of a later download in the same file that runs: that one is
   reported at its own severity. Every download string on such a line is
   read as text, and quoted strings are read left to right; a quote that
   never closes, or one after a backslash, opens no string. A download's
-  text span starts at its own `curl` or `wget` and never covers another
+  text span starts at its own lower-case `curl` or `wget`, ends at the
+  latest where the string it starts in closes, and never covers another
   network call on the line, another `curl` or `wget` included.
-- Ruby and Perl `system "…"` and `exec "…"` without parentheses count as a
-  call that runs a download, so `system "curl … | sh"` is no longer read as
-  text.
+- In Ruby and Perl files, `system "…"` and `exec "…"` without parentheses
+  at the start of a statement count as a call that runs a download, so
+  `system "curl … | sh"` is no longer read as text; the word `system`
+  before a string in prose or in other languages is not a call.
 - Development harnesses, not published: `scripts/capability-edit-bench.mjs`
   applies a catalog of edits to clean plugins and skills and scores what
   `verify` reports; `scripts/capability-replay.mjs` replays marketplace
