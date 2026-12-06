@@ -15,7 +15,13 @@ const ANSI_ESCAPES = /\u001B\[[0-9;?]*[ -\/]*[@-~]|\u001B[@-_]/g;
  * on some terminals), and the bidirectional overrides and isolates that can
  * reorder how a line displays.
  */
-const CONTROL_CHARS = /[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g;
+const CONTROL_CHARS = /[\u0000-\u001F\u007F]/g;
+/** C1 controls and bidi overrides: shown as a `<U+XXXX>` marker, so two names that differ only by one stay distinct. */
+const MARKED_CHARS = /[\u0080-\u009F\u202A-\u202E\u2066-\u2069]/g;
+
+function marker(ch: string): string {
+  return `<U+${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}>`;
+}
 
 function compareText(a: string, b: string): number {
   return a === b ? 0 : a < b ? -1 : 1;
@@ -24,11 +30,16 @@ function compareText(a: string, b: string): number {
 /**
  * Sanitize untrusted text (finding messages quote artifact content verbatim)
  * so it cannot forge report lines or emit terminal escape sequences:
- * newlines/tabs collapse to a single space, ANSI escapes and other control
- * characters are stripped.
+ * newlines/tabs collapse to a single space, ANSI escapes and other C0 control
+ * characters are stripped, and C1 controls and bidi overrides become a
+ * visible `<U+XXXX>` marker.
  */
 export function sanitizeText(text: string): string {
-  return text.replace(ANSI_ESCAPES, '').replace(/[\r\n\t\u2028\u2029]+/g, ' ').replace(CONTROL_CHARS, '');
+  return text
+    .replace(ANSI_ESCAPES, '')
+    .replace(/[\r\n\t\u2028\u2029]+/g, ' ')
+    .replace(CONTROL_CHARS, '')
+    .replace(MARKED_CHARS, marker);
 }
 
 function sanitizeFinding(f: Finding): Finding {

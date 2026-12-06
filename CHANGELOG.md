@@ -25,15 +25,20 @@ All notable changes to Casefile are recorded here.
   inline hooks and servers in a marketplace name their plugin; hosts on the
   line a behavior signal matched, and in a server's arguments, are `network`
   entries; text cut at 160 characters keeps a digest of the whole. A hook
-  matcher with an alternative that matches every name (`Bash|.*`) is `all`,
-  and a `matcher` key inside a hook action is not read. An entry lists at
-  most 16 evidence pointers. Locks must hold the manifest in canonical form
-  with known attribute names and no control characters.
+  matcher that can match every name (`Bash|.*`, `.{1}`, `x{0}`) or does not
+  compile is `all`, and only the matcher of a hook group directly under the
+  event is read. An entry lists at most 16 evidence pointers. Locks must
+  hold the manifest in canonical form, with the attributes each kind uses,
+  text no longer than Casefile writes, and no control characters; every
+  lock Casefile writes for the fixtures and benchmark cases validates.
 - Long hook matchers, tool grants, and permission rules are read in linear
   time (a padded `allowed-tools: Bash(` line took seconds before).
-- Error messages are sanitized like report text, and sanitizing also removes
-  C1 control characters and bidirectional overrides.
-- A quoted frontmatter key (`"tools": Bash`) is read as the key it names.
+- Error messages are sanitized like report text, and sanitizing shows C1
+  control characters and bidirectional overrides as a `<U+XXXX>` marker, so
+  two file names that differ only by one stay apart.
+- A quoted frontmatter key (`"tools": Bash`, also with escapes) is read as
+  the key it names; a tool grant in YAML Casefile does not read is
+  `scan/manifest-unparseable`, not an inherited grant.
 - New `capability/agent-inherits-tools` (info): an agent with no `tools`
   field gets every tool of the session, MCP tools included.
 

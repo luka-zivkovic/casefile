@@ -29,7 +29,7 @@ import { parseFrontmatter } from '../frontmatter.js';
 import { frontmatterValue } from '../yaml-subset.js';
 import type { Finding, MarketplaceEntryRef } from '../types.js';
 import { isBinaryFile, VENDORED_DIRS, type WalkEntry } from '../walk.js';
-import { isBroadToolGrant, scanText } from './capability.js';
+import { declaredTools, isBroadToolGrant, scanText, unreadableToolsFinding } from './capability.js';
 import { literalUrls, matcherBreadth, networkFact, toolNames, urlTarget, withCapability, type CapabilityFact } from '../capabilities.js';
 import { finding, readTextChecked, relTo, type CheckContext } from './context.js';
 import { fetchName, runtimeFetches } from './runtime-fetch.js';
@@ -155,21 +155,23 @@ function hookActions(value: unknown): HookAction[] {
   if (!isRecord(events)) return out;
   // Depth first, in order, with an explicit stack: nesting cannot exhaust the call stack.
   const visit = (event: string, root: unknown) => {
-    const stack: Array<[unknown, string | undefined]> = [[root, undefined]];
+    // [node, matcher in force, inside a group's `hooks` list]
+    const stack: Array<[unknown, string | undefined, boolean]> = [[root, undefined, false]];
     while (stack.length > 0) {
-      const [node, inherited] = stack.pop()!;
+      const [node, inherited, inAction] = stack.pop()!;
       if (Array.isArray(node)) {
-        for (let i = node.length - 1; i >= 0; i--) stack.push([node[i], inherited]);
+        for (let i = node.length - 1; i >= 0; i--) stack.push([node[i], inherited, inAction]);
         continue;
       }
       if (!isRecord(node)) continue;
-      // Only a group (an object with a `hooks` list) sets the matcher; a `matcher` key inside an action is not read.
-      const group = Array.isArray(node['hooks']);
+      // Only a group (an object under the event, with a `hooks` list) sets the matcher. Anything
+      // inside a group's list is an action: its `matcher` key is not read, even beside a `hooks` key.
+      const group = !inAction && Array.isArray(node['hooks']);
       const matcher = group && typeof node['matcher'] === 'string' ? node['matcher'] : inherited;
       const where = matcher === undefined ? { event } : { event, matcher };
       if (typeof node['command'] === 'string') out.push({ ...where, command: node['command'] });
       else if (typeof node['url'] === 'string') out.push({ ...where, url: node['url'] });
-      if (group) stack.push([node['hooks'], matcher]);
+      if (Array.isArray(node['hooks'])) stack.push([node['hooks'], matcher, true]);
     }
   };
   for (const [event, matchers] of Object.entries(events)) visit(event, matchers);
@@ -953,9 +955,16 @@ class SurfaceScan {
     } catch {
       return;
     }
-    const tools = kind === 'command' ? frontmatter['allowed-tools'] : frontmatter['tools'];
+    const key = kind === 'command' ? 'allowed-tools' : 'tools';
+    const declared = declaredTools(text, frontmatter, key);
+    if ('unreadable' in declared) {
+      // The grant may be there in a form Casefile does not read: a coverage gap, not an inherited grant.
+      this.findings.push(unreadableToolsFinding(kind, key, rel, declared.unreadable));
+      return;
+    }
+    const tools = 'tools' in declared ? declared.tools : '';
     if (!tools) {
-      if (kind === 'agent' && !Object.prototype.hasOwnProperty.call(frontmatter, 'tools')) {
+      if (kind === 'agent' && 'present' in declared && !declared.present) {
         // Claude Code gives an agent with no `tools` field every tool of the session, MCP tools included.
         this.findings.push(
           withCapability(

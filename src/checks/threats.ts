@@ -2464,11 +2464,12 @@ export function detectThreats(text: string, relFile: string, context: string, la
       for (const l of behavior) {
         if (hosts.size > MAX_SUBJECTS_PER_FINDING) break;
         if (!l.text.includes('://') && !l.text.includes('/dev/')) continue;
-        for (const fact of threatNetworkFacts(l.text)) if (fact.subject !== 'unknown' && !hosts.has(fact.subject)) hosts.set(fact.subject, fact);
+        for (const fact of threatNetworkFacts(l.text, { bareIps: false })) if (fact.subject !== 'unknown' && !hosts.has(fact.subject)) hosts.set(fact.subject, fact);
       }
       unitHosts = [...hosts.values()];
     }
-    return [...threatNetworkFacts(line, detail), ...unitHosts];
+    // Only a capture or tunnel signal names a host in its detail; other details name files.
+    return [...threatNetworkFacts(line, { serviceHost: SERVICE_SIGNALS.has(ruleId) ? detail : undefined }), ...unitHosts];
   };
   for (const hit of hits) {
     const downgraded = hit.signatureOnly || options.mention === true || options.example === true;
@@ -2501,6 +2502,9 @@ export function detectThreats(text: string, relFile: string, context: string, la
   }
   return findings;
 }
+
+/** Signals whose detail is the capture or tunnel service host they matched. */
+const SERVICE_SIGNALS = new Set(['capability/drop-endpoint', 'capability/tunnel-connection', 'capability/tunnel-endpoint']);
 
 /** Signals that contact a host: their hit line's hosts become `network` entries. */
 const NETWORK_SIGNALS = new Set([

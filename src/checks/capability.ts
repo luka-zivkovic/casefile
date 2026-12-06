@@ -8,6 +8,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { lineNetworkFacts, toolNames, withCapability, type CapabilityFact } from '../capabilities.js';
 import { parseFrontmatter } from '../frontmatter.js';
+import { frontmatterValue } from '../yaml-subset.js';
 import type { Finding } from '../types.js';
 import { isBinaryFile } from '../walk.js';
 import { finding, readTextChecked, relTo, splitLinesCapped, truncationFinding, type CheckContext } from './context.js';
@@ -229,7 +230,7 @@ export function scanText(
     // A pipe-to-shell / eval-download match on THIS line subsumes the generic
     // network-call rule for THIS line only (other lines still report freely).
     let networkSubsumedHere = false;
-    // A download on this line that reads as text: the line's other matches add no facts either.
+    // A download on this line that reads as text: the line's plain network call adds no host either.
     let textHere = false;
     for (const rule of LINE_RULES) {
       if (rule.ruleId === 'capability/network-call' && networkSubsumedHere) continue;
@@ -257,7 +258,11 @@ export function scanText(
       // A download that only appears as text is not a capability; neither is a
       // rule whose reported finding was text, since its evidence would not hold.
       const target = reported.get(rule.ruleId);
-      if (!textHere && target) withCapability(target, ...lineFacts(rule.ruleId, current, relFile));
+      // A download that reads as text adds no facts here, nor does the line's plain network
+      // call, which is that text too; the line's other matches (a secret read) still do.
+      if (target && !textOnly && !(textHere && rule.ruleId === 'capability/network-call')) {
+        withCapability(target, ...lineFacts(rule.ruleId, current, relFile));
+      }
     }
   }
   findings.push(...detectThreats(text, relFile, context, language, line === undefined ? { dialect } : { line, dialect }));
@@ -342,6 +347,36 @@ function hasUnscopedBash(tools: string): boolean {
   return false;
 }
 
+/** What a frontmatter declares under a tool-grant key such as `tools` or `allowed-tools`. */
+export type DeclaredTools = { tools: string } | { present: boolean } | { unreadable: number };
+
+/**
+ * The tool grant under `key`. The tolerant parser reads the usual forms; a key
+ * it does not see, such as a quoted key with escapes, is looked up with the
+ * YAML subset reader, which reports a form it does not follow as unreadable.
+ */
+export function declaredTools(text: string, frontmatter: Record<string, string>, key: string): DeclaredTools {
+  if (Object.prototype.hasOwnProperty.call(frontmatter, key)) return frontmatter[key] ? { tools: frontmatter[key] } : { present: true };
+  const declared = frontmatterValue(text, key);
+  if (declared === undefined) return { present: false };
+  if ('unreadable' in declared) return { unreadable: declared.line };
+  const value = declared.value;
+  if (typeof value === 'string' && value.trim() !== '') return { tools: value };
+  if (Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === 'string')) return { tools: value.join(', ') };
+  return { present: true };
+}
+
+/** The finding for a tool grant written in YAML that Casefile does not read. */
+export function unreadableToolsFinding(owner: string, key: string, file: string, line: number): Finding {
+  return finding(
+    'scan/manifest-unparseable',
+    'info',
+    `${owner} frontmatter \`${key}\` uses YAML that Casefile does not read, so its tool grant was not analyzed`,
+    file,
+    line,
+  );
+}
+
 export function capabilityCheck(ctx: CheckContext): Finding[] {
   const findings: Finding[] = [];
 
@@ -358,7 +393,9 @@ export function capabilityCheck(ctx: CheckContext): Finding[] {
     } catch {
       continue;
     }
-    const tools = fm['allowed-tools'];
+    const declared = declaredTools(text, fm, 'allowed-tools');
+    if ('unreadable' in declared) findings.push(unreadableToolsFinding('skill', 'allowed-tools', relSkill, declared.unreadable));
+    const tools = 'tools' in declared ? declared.tools : '';
     if (tools) {
       findings.push(
         withCapability(finding('capability/allowed-tools', 'info', `skill declares allowed-tools: ${tools}`, relSkill), {

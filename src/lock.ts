@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import {
-  ATTRIBUTE_NAMES,
   attributeKind,
   CAPABILITY_KINDS,
   canonicalManifest,
   capabilityDriftEmpty,
   classifyCapabilityDrift,
+  KIND_ATTRIBUTES,
   MAX_EVIDENCE,
+  MAX_STORED_TEXT,
   ORDERED_ATTRIBUTES,
   type CapabilityDrift,
   type CapabilityEntry,
@@ -296,7 +297,8 @@ function parseEvidence(value: unknown, label: string): CapabilityEvidence {
   const evidence = requireRecord(value, label);
   requireKeys(evidence, ['ruleId', 'file'], ['line'], label);
   const file = requireString(evidence.file, `${label}.file`);
-  if (path.posix.isAbsolute(file) || path.win32.isAbsolute(file) || file.split(/[\\/]/).includes('..')) {
+  // Casefile writes artifact paths with `/`; on Linux `\` is part of a file name.
+  if (path.posix.isAbsolute(file) || path.win32.isAbsolute(file) || file.split('/').includes('..')) {
     throw new LockValidationError(`${label}.file must be relative to the artifact and stay inside it`);
   }
   const parsed: CapabilityEvidence = { ruleId: requireString(evidence.ruleId, `${label}.ruleId`), file };
@@ -309,10 +311,11 @@ function parseEvidence(value: unknown, label: string): CapabilityEvidence {
   return parsed;
 }
 
-/** Manifest text as Casefile writes it: no control characters or bidirectional overrides. */
+/** Manifest text as Casefile writes it: sanitized, and no longer than a clipped text. */
 function requireCleanText(value: unknown, label: string): string {
   const text = requireString(value, label);
   if (sanitizeText(text) !== text) throw new LockValidationError(`${label} holds control characters`);
+  if (text.length > MAX_STORED_TEXT) throw new LockValidationError(`${label} is longer than ${MAX_STORED_TEXT} characters`);
   return text;
 }
 
@@ -329,7 +332,7 @@ function parseCapabilities(value: unknown, label: string): CapabilityEntry[] {
     const attributes: Record<string, string[]> = {};
     for (const [name, values] of Object.entries(rawAttributes)) {
       // Names are checked before they are quoted in an error, so the message holds no lock text.
-      if (!ATTRIBUTE_NAMES.has(name)) throw new LockValidationError(`${at}.attributes has an unknown attribute name`);
+      if (!KIND_ATTRIBUTES[kind].has(name)) throw new LockValidationError(`${at}.attributes has an attribute name that kind ${kind} does not use`);
       if (!Array.isArray(values) || values.length === 0) throw new LockValidationError(`${at}.attributes.${name} must be a non-empty array`);
       attributes[name] = values.map((v, i) => requireCleanText(v, `${at}.attributes.${name}[${i}]`));
       const kindOf = attributeKind(name);

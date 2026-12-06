@@ -162,12 +162,30 @@ function snapshot(repoDir, sha, subdir, destDir) {
   const dest = path.resolve(destDir);
   fs.rmSync(dest, { recursive: true, force: true });
   fs.mkdirSync(dest, { recursive: true });
+  const realDest = fs.realpathSync(dest);
   const entries = treeEntries(repoDir, sha, subdir);
+  // A tree whose paths collide (also when case is ignored), or that puts a
+  // file or symlink where another entry needs a directory, is not replayed:
+  // writing it could follow a link the tree itself planted.
+  const leaves = new Set();
+  for (const entry of entries) {
+    const key = entry.rel.toLowerCase();
+    if (leaves.has(key)) throw new Error('tree holds two entries at one path');
+    leaves.add(key);
+  }
+  for (const entry of entries) {
+    const parts = entry.rel.toLowerCase().split('/');
+    for (let i = 1; i < parts.length; i++) {
+      if (leaves.has(parts.slice(0, i).join('/'))) throw new Error('tree holds an entry under a file or symlink');
+    }
+  }
   const contents = blobs(repoDir, entries.map((e) => e.oid));
   const target = (rel) => {
     const abs = path.resolve(dest, rel);
     if (!abs.startsWith(dest + path.sep)) throw new Error('tree holds a path that leaves the snapshot');
     fs.mkdirSync(path.dirname(abs), { recursive: true });
+    const parent = fs.realpathSync(path.dirname(abs));
+    if (parent !== realDest && !parent.startsWith(realDest + path.sep)) throw new Error('tree holds a path that leaves the snapshot');
     return abs;
   };
   for (const entry of entries.filter((e) => e.mode !== '120000')) {
@@ -180,6 +198,8 @@ function snapshot(repoDir, sha, subdir, destDir) {
   if (!fs.existsSync(root) || fs.lstatSync(root).isSymbolicLink() || !fs.lstatSync(root).isDirectory()) {
     throw new Error('plugin path is not a directory in the tree');
   }
+  const realRoot = fs.realpathSync(root);
+  if (realRoot !== realDest && !realRoot.startsWith(realDest + path.sep)) throw new Error('plugin path leaves the snapshot');
   return root;
 }
 
@@ -267,8 +287,10 @@ for (const bump of bumps) {
     fetchCommit(repoDir, bump.to);
     const oldRoot = snapshot(repoDir, bump.from, bump.path, path.join(snapDir, 'old'));
     const newRoot = snapshot(repoDir, bump.to, bump.path, path.join(snapDir, 'new'));
-    const before = scanTwice(oldRoot, path.join(snapDir, 'old-moved', 'artifact'));
-    const after = scanTwice(newRoot, path.join(snapDir, 'new-moved', 'artifact'));
+    // The moved copies live outside the snapshots, so no tree can reach them.
+    const movedDir = path.join(work, 'moved', path.basename(snapDir));
+    const before = scanTwice(oldRoot, path.join(movedDir, 'old', 'artifact'));
+    const after = scanTwice(newRoot, path.join(movedDir, 'new', 'artifact'));
     const drift = classifyCapabilityDrift(before.report.capabilities, after.report.capabilities);
     Object.assign(result, {
       status: 'scanned',

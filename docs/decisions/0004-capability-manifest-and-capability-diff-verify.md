@@ -296,6 +296,37 @@ appeared. The build now:
   messages;
 - reads long matchers, tool grants, and permission rules in linear time.
 
+A second independent review of that work reproduced eight more defects,
+fixed before the commit that follows it. Casefile now:
+
+- writes only locks that its own validation accepts: an attribute with no
+  values is left out, and evidence paths are checked for `..` by `/`
+  segment only (a file named `..\x.sh` is a file name on Linux). Every
+  fixture and benchmark case is locked, written out, read back, and
+  verified in the tests;
+- validates each entry's attributes against its kind, and the length of
+  every stored subject and value;
+- counts two hooks whose finding messages read the same as two;
+- reads a matcher as `all` when it needs no literal name character
+  (`.{1}`, `x{0}`, `(?<n>.*)\k<n>`) or does not compile as a JavaScript
+  regular expression, and reads it only from a hook group directly under
+  the event (an action's own `hooks` list does not make it a group);
+- skips, on a line whose download reads as text, only the download's facts
+  and the plain network call, so a secret read there still shows;
+- takes a host from a threat signal's detail only for the capture and
+  tunnel signals, and reads no bare IPv4 address after `==` or on the
+  other lines of a unit;
+- shows C1 controls and bidi overrides as `<U+XXXX>` instead of removing
+  them, so two file names cannot merge into one subject;
+- reads a `tools` or `allowed-tools` key that the tolerant parser misses
+  with the YAML subset reader, and reports a form it does not follow as
+  `scan/manifest-unparseable` instead of as inherited tools.
+
+The replay harness also refuses a tree whose paths collide (also when case
+is ignored) or that puts an entry under a file or symlink, checks the real
+path of every parent before it writes, and keeps its moved copies outside
+the snapshot directory.
+
 Known limits that remain:
 
 - Subjects name files, so a rename reads as one entry removed and another
@@ -310,6 +341,14 @@ Known limits that remain:
 - The harness fetches only over HTTPS and writes snapshots from raw blobs
   (no checkout, archive, attributes, or filter drivers); a plugin whose
   source is not a plain HTTPS git remote is not replayed.
+- C0 controls are still removed, not marked, so two file names that
+  differ only by one still merge in report text and in the manifest. This
+  predates the manifest.
+- A file name that holds a literal `<U+202E>` reads the same as one that
+  holds the override itself.
+- Lock validation checks form, not facts: evidence is not cross-checked
+  against the locked findings, so a hand-edited lock with a recomputed
+  digest can carry evidence that no finding supports.
 
 ## Consequences
 

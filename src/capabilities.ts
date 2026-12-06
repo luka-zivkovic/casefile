@@ -85,27 +85,20 @@ export const COUNT_ATTRIBUTES: ReadonlySet<string> = new Set(['occurrences']);
 /** Kinds that carry an `occurrences` count. */
 export const COUNTED_KINDS: ReadonlySet<string> = new Set(['hook', 'persistence', 'privilege', 'behavior']);
 
-/** Every attribute name a manifest may hold; a lock with any other name is invalid. */
-export const ATTRIBUTE_NAMES: ReadonlySet<string> = new Set([
-  'action',
-  'address',
-  'breadth',
-  'command',
-  'fetch',
-  'host',
-  'launch',
-  'matcher',
-  'mode',
-  'occurrences',
-  'pin',
-  'program',
-  'reason',
-  'signal',
-  'source',
-  'tools',
-  'transport',
-  'version',
-]);
+/** The attributes each kind may hold; a lock entry with any other attribute is invalid. */
+export const KIND_ATTRIBUTES: Readonly<Record<CapabilityKind, ReadonlySet<string>>> = {
+  hook: new Set(['action', 'command', 'host', 'matcher', 'occurrences']),
+  server: new Set(['command', 'fetch', 'host', 'launch', 'program', 'transport']),
+  shell: new Set(['action', 'breadth', 'command', 'mode', 'tools']),
+  'runtime-fetch': new Set(['pin', 'source', 'version']),
+  network: new Set(['address', 'transport']),
+  'secret-read': new Set(),
+  'write-outside': new Set(),
+  persistence: new Set(['occurrences']),
+  privilege: new Set(['occurrences']),
+  behavior: new Set(['occurrences', 'signal']),
+  'opaque-content': new Set(['reason']),
+};
 
 /**
  * Every other attribute is a set: a new value widens the entry (a new host,
@@ -202,6 +195,8 @@ export function capabilityFacts(finding: Finding): readonly CapabilityFact[] {
 
 /** Longest subject or attribute value kept; artifact text can be arbitrarily long. */
 const MAX_TEXT = 160;
+/** Longest text a manifest holds: MAX_TEXT, then `…#` and a 12-digit digest. */
+export const MAX_STORED_TEXT = MAX_TEXT + 14;
 /** Most values one attribute keeps (a grant listing hundreds of tools stays bounded). */
 const MAX_VALUES = 64;
 /** Added to an attribute that had more values than it keeps, so the cut is visible. */
@@ -272,7 +267,7 @@ export function buildManifest(findings: readonly Finding[], clean: (text: string
     string,
     { kind: CapabilityKind; subject: string; attributes: Map<string, Set<string>>; evidence: CapabilityEvidence[]; findings: Set<string> }
   >();
-  const add = (fact: CapabilityFact, evidence: CapabilityEvidence, findingKey: string) => {
+  const add = (fact: CapabilityFact, evidence: CapabilityEvidence, occurrence: string) => {
     const subject = clip(clean(fact.subject)) || 'unknown';
     const key = entryKey(fact.kind, subject);
     let entry = entries.get(key);
@@ -281,7 +276,7 @@ export function buildManifest(findings: readonly Finding[], clean: (text: string
       entries.set(key, entry);
     }
     entry.evidence.push(evidence);
-    entry.findings.add(findingKey);
+    entry.findings.add(occurrence);
     for (const [name, raw] of Object.entries(fact.attributes ?? {})) {
       const values = entry.attributes.get(name) ?? new Set<string>();
       entry.attributes.set(name, values);
@@ -295,16 +290,20 @@ export function buildManifest(findings: readonly Finding[], clean: (text: string
   for (const finding of findings) {
     const evidence: CapabilityEvidence = { ruleId: finding.ruleId, file: clean(finding.file) };
     if (finding.line !== undefined) evidence.line = finding.line;
-    // The report keeps one finding per rule, severity, file, line, and message; occurrences count the same way.
+    // An occurrence is a finding as the report keeps it (rule, severity, file, line, message), told
+    // apart by what the fact records: two hooks whose finding messages match still differ in command.
     const findingKey = `${finding.ruleId}\0${finding.severity}\0${evidence.file}\0${finding.line ?? ''}\0${clean(finding.message)}`;
-    for (const fact of capabilityFacts(finding)) add(fact, evidence, findingKey);
+    for (const fact of capabilityFacts(finding)) add(fact, evidence, `${findingKey}\0${JSON.stringify(fact.attributes ?? {})}`);
     const reason = OPAQUE_RULES[finding.ruleId];
     if (reason !== undefined) add({ kind: 'opaque-content', subject: finding.file, attributes: { reason } }, evidence, findingKey);
   }
   return canonicalManifest(
     [...entries.values()].map((entry) => {
       const evidence = canonicalManifest([{ kind: entry.kind, subject: entry.subject, attributes: {}, evidence: entry.evidence }])[0].evidence;
-      const attributes: Record<string, string[]> = Object.fromEntries([...entry.attributes].map(([name, values]) => [name, [...values]]));
+      // An attribute whose every value cleaned to nothing (`tools: []`, an empty command) is left out.
+      const attributes: Record<string, string[]> = Object.fromEntries(
+        [...entry.attributes].filter(([, values]) => values.size > 0).map(([name, values]) => [name, [...values]]),
+      );
       if (COUNTED_KINDS.has(entry.kind)) attributes['occurrences'] = [String(entry.findings.size)];
       return { kind: entry.kind, subject: entry.subject, attributes, evidence: evidence.slice(0, MAX_EVIDENCE) };
     }),
@@ -368,14 +367,17 @@ export function lineNetworkFacts(line: string): CapabilityFact[] {
 }
 
 const DEV_SOCKET = /\/dev\/(?:tcp|udp)\/([A-Za-z0-9.-]{1,253})\//g;
-const BARE_IPV4 = /(?<![\w.:/-])(\d{1,3}(?:\.\d{1,3}){3})(?![\w.])/g;
+// Not after `==` (a pinned version such as `pkg==2.1.0.4`).
+const BARE_IPV4 = /(?<![\w.:/-]|==)(\d{1,3}(?:\.\d{1,3}){3})(?![\w.])/g;
 
 /**
  * Network facts for a line that a threat signal matched: literal URLs, a
- * `/dev/tcp/<host>/` socket, a bare IPv4 address, or the endpoint host the
- * signal named (`detail`). A signal that names no host gives `unknown`.
+ * `/dev/tcp/<host>/` socket, and, on the matched line itself (`bareIps`), a
+ * bare IPv4 address. `serviceHost` is the capture or tunnel service host the
+ * signal named. A line that names no host gives `unknown`.
  */
-export function threatNetworkFacts(line: string, detail?: string): CapabilityFact[] {
+export function threatNetworkFacts(line: string, options: { bareIps?: boolean; serviceHost?: string } = {}): CapabilityFact[] {
+  const { bareIps = true, serviceHost: detail } = options;
   const facts = literalUrls(line).map(networkFact).filter((fact) => fact !== UNKNOWN_NETWORK);
   const hosts = new Set(facts.map((fact) => fact.subject));
   const add = (host: string, transport: UrlTarget['transport']) => {
@@ -386,8 +388,10 @@ export function threatNetworkFacts(line: string, detail?: string): CapabilityFac
     facts.push({ kind: 'network', subject: name, attributes: { transport: LOOPBACK.test(name) ? 'local' : transport, address } });
   };
   for (const match of line.matchAll(DEV_SOCKET)) add(match[1], 'plaintext');
-  for (const match of line.matchAll(BARE_IPV4)) {
-    if (match[1].split('.').every((octet) => Number(octet) <= 255)) add(match[1], 'unknown');
+  if (bareIps) {
+    for (const match of line.matchAll(BARE_IPV4)) {
+      if (match[1].split('.').every((octet) => Number(octet) <= 255)) add(match[1], 'unknown');
+    }
   }
   if (detail !== undefined && !detail.includes('://')) {
     const host = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.){1,8}[A-Za-z]{2,63}$/.exec(detail.trim());
@@ -403,17 +407,26 @@ export function matcherBreadth(matcher: string | undefined): 'specific' | 'all' 
 }
 
 const WORD_CHAR = /[A-Za-z0-9_]/;
+/** A `{n}`, `{n,}`, or `{n,m}` quantifier at the start of the text. */
+const QUANTIFIER = /^\{(\d+)(,\d*)?\}/;
 
 /**
- * Whether a matcher, read as a regular expression tested against a tool or
- * source name (ASSUMPTION: Claude Code's documented matcher semantics, not
- * anchored), can match every name. It is specific only when each top-level
- * alternative needs at least one literal word character outside a group, so
- * `Bash|.*`, `*`, `(Bash)?`, and `^.*$` all count as every name. An
- * expression that does not parse counts as every name too. One pass to pair
- * brackets, then each character is read once more: linear in the length.
+ * Whether a matcher, read as a JavaScript regular expression tested against
+ * a tool or source name (ASSUMPTION: Claude Code's documented matcher
+ * semantics, not anchored), can match every name. An expression that does
+ * not compile counts as every name. Otherwise it is specific only when each
+ * top-level alternative needs at least one literal word character outside a
+ * group, class, or escape, so `Bash|.*`, `*`, `(Bash)?`, `.{1}`, and `^.*$`
+ * all count as every name. Compiling does not run the expression; the reader
+ * pairs brackets in one pass and reads each character once more, so it is
+ * linear in the length.
  */
 function matchesEveryName(matcher: string): boolean {
+  try {
+    new RegExp(matcher);
+  } catch {
+    return true;
+  }
   const n = matcher.length;
   // For a `(` or `[`, the index of its closing bracket.
   const close = new Int32Array(n);
@@ -421,11 +434,11 @@ function matchesEveryName(matcher: string): boolean {
   for (let i = 0; i < n; i++) {
     const ch = matcher[i];
     if (ch === '\\') {
-      i++;
+      i += escapeLength(matcher, i) - 1;
     } else if (ch === '[') {
+      // JavaScript classes: `[]` matches nothing and `[^]` matches anything; the first `]` closes.
       let j = i + 1;
       if (matcher[j] === '^') j++;
-      if (matcher[j] === ']') j++;
       while (j < n && matcher[j] !== ']') j += matcher[j] === '\\' ? 2 : 1;
       if (j >= n) return true;
       close[i] = j;
@@ -445,7 +458,7 @@ function matchesEveryName(matcher: string): boolean {
     let from = start;
     for (let i = start; i <= end; i++) {
       if (i < end && matcher[i] !== '|') {
-        if (matcher[i] === '\\') i++;
+        if (matcher[i] === '\\') i += escapeLength(matcher, i) - 1;
         else if (matcher[i] === '(' || matcher[i] === '[') i = close[i];
         continue;
       }
@@ -454,7 +467,7 @@ function matchesEveryName(matcher: string): boolean {
       let b = i;
       from = i + 1;
       while (a < b && matcher[a] === '^') a++;
-      while (b > a && matcher[b - 1] === '$') b--;
+      while (b > a && matcher[b - 1] === '$' && matcher[b - 2] !== '\\') b--;
       if (a === b) return true;
       if (matcher[a] === '(' && close[a] === b - 1) {
         if (matcher[a + 1] === '?') {
@@ -476,22 +489,52 @@ function matchesEveryName(matcher: string): boolean {
   return false;
 }
 
-/** Whether [a, b) needs a literal word character outside any group or class. */
+/** Characters an escape sequence at `i` spans; the sequence never counts as a literal. */
+function escapeLength(matcher: string, i: number): number {
+  const next = matcher[i + 1];
+  if (next === undefined) return 1;
+  if (next === 'k' && matcher[i + 2] === '<') {
+    // A group name is short; the search stops after 64 characters so `\k<\k<…` stays linear.
+    const gt = matcher.slice(i + 3, i + 3 + 64).indexOf('>');
+    return gt === -1 ? 2 : gt + 4;
+  }
+  if (next === 'x' && /^[0-9A-Fa-f]{2}$/.test(matcher.slice(i + 2, i + 4))) return 4;
+  if (next === 'u' && /^[0-9A-Fa-f]{4}$/.test(matcher.slice(i + 2, i + 6))) return 6;
+  if (next === 'c' && /^[A-Za-z]$/.test(matcher[i + 2] ?? '')) return 3;
+  if (next >= '1' && next <= '9') {
+    let j = i + 2;
+    while (j < matcher.length && j < i + 12 && matcher[j] >= '0' && matcher[j] <= '9') j++;
+    return j - i;
+  }
+  return 2;
+}
+
+/** Whether [a, b) needs a literal word character outside any group, class, escape, or quantifier. */
 function needsLiteral(matcher: string, a: number, b: number, close: Int32Array): boolean {
   for (let i = a; i < b; i++) {
     const ch = matcher[i];
     if (ch === '\\') {
-      i++;
+      i += escapeLength(matcher, i) - 1;
       continue;
     }
     if (ch === '(' || ch === '[') {
       i = close[i];
       continue;
     }
+    if (ch === '{') {
+      // A quantifier's digits are not literals; a brace that is not a quantifier is a literal `{`.
+      const q = QUANTIFIER.exec(matcher.slice(i, Math.min(b, i + 40)));
+      if (q) i += q[0].length - 1;
+      continue;
+    }
     if (!WORD_CHAR.test(ch)) continue;
     const next = matcher[i + 1];
-    const optional = next === '?' || next === '*' || (next === '{' && (matcher[i + 2] === '0' || matcher[i + 2] === ','));
-    if (!optional) return true;
+    if (next === '?' || next === '*') continue;
+    if (next === '{') {
+      const q = QUANTIFIER.exec(matcher.slice(i + 1, Math.min(b, i + 41)));
+      if (q && Number(q[1]) === 0) continue;
+    }
+    return true;
   }
   return false;
 }
