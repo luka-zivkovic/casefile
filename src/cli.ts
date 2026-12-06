@@ -15,7 +15,7 @@ import { DiscoveryError } from './discover.js';
 import { describeChange, describeEntry } from './capabilities.js';
 import { createLock, LockValidationError, parseLock, verifyArtifact } from './lock.js';
 import { atomicWriteText, validateExternalDestination, type SafeDestination } from './output.js';
-import { renderMarkdown, TOOL_VERSION } from './report.js';
+import { renderMarkdown, sanitizeText, TOOL_VERSION } from './report.js';
 import { renderSarif } from './sarif.js';
 import { scanArtifact } from './scan.js';
 import { defaultDbPath, ReportStore } from './store.js';
@@ -219,7 +219,8 @@ program
           ['narrowed', caps.narrowed.map(describeChange)],
         ];
         for (const [label, lines] of listed) {
-          for (const line of lines.slice(0, CAPABILITY_LINES)) console.log(`  ${label}: ${line}`);
+          // Lock entries are read from the lock file, so they are sanitized like scanned text.
+          for (const line of lines.slice(0, CAPABILITY_LINES)) console.log(`  ${label}: ${sanitizeText(line)}`);
           if (lines.length > CAPABILITY_LINES) console.log(`  ${label}: … ${lines.length - CAPABILITY_LINES} more (see --json)`);
         }
         console.log(

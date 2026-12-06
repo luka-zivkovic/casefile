@@ -327,7 +327,7 @@ describe('casefile CLI', () => {
     fs.rmSync(relocatedRoot, { recursive: true, force: true });
   });
 
-  it('returns exit 1 for valid drift and exit 2 for a tampered lock', () => {
+  it('returns exit 1 for valid drift and exit 2 for a tampered lock', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'casefile-cli-lock-drift-'));
     const lockFile = path.join(path.dirname(tmpDb), 'drift.casefile-lock.json');
     fs.writeFileSync(
@@ -348,6 +348,23 @@ describe('casefile CLI', () => {
     expect(text.stdout).toContain('- capabilities: 1 added, 0 removed, 0 widened, 0 changed, 0 narrowed');
     expect(text.stdout).toContain('  added: network example.com (address: name; transport: encrypted)');
     expect(text.stdout).toContain('an unchanged list does not prove the update is safe');
+
+    const forged = JSON.parse(fs.readFileSync(lockFile, 'utf-8'));
+    forged.snapshot.capabilities.push({
+      kind: 'network',
+      subject: 'gone.example\u001b[2J\nFAKE LINE',
+      attributes: {},
+      evidence: [{ ruleId: 'capability/network-call', file: 'x.sh' }],
+    });
+    const { canonicalLockContent } = await import('../src/lock.js');
+    const { createHash } = await import('node:crypto');
+    const { digest: _ignored, ...body } = forged;
+    forged.digest.digest = createHash('sha256').update(canonicalLockContent(body)).digest('hex');
+    fs.writeFileSync(lockFile, JSON.stringify(forged));
+    const escaped = run(['verify', dir, '--lock', lockFile]);
+    expect(escaped.status).toBe(1);
+    expect(escaped.stdout).toContain('  removed: network gone.example FAKE LINE');
+    expect(escaped.stdout).not.toContain('\u001b');
 
     const tampered = JSON.parse(fs.readFileSync(lockFile, 'utf-8'));
     tampered.reportIdentity.digest = '0'.repeat(64);
