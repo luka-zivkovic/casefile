@@ -374,20 +374,44 @@ export function lineNetworkFacts(line: string): CapabilityFact[] {
 }
 
 const DEV_SOCKET = /\/dev\/(?:tcp|udp)\/([A-Za-z0-9.-]{1,253})\//g;
-// Not a version: after a version operator (`==`, `>=`, `~=`, `^`, `~`), a `v` (`v1.2.3.4`), or a name
-// that ends in `version` (`VERSION=`, `__version__ = "`, `"version": "`). An address after `@`
-// (`root@…`), `>`, or a flag (`-v `) is a host. A range with a prefix length (`10.0.0.0/8`) is not one.
-const BARE_IPV4 = /(?<![\w.:/^~!-]|[=<>~!]=|version[_"'\s:=]{0,6})(\d{1,3}(?:\.\d{1,3}){3})(?![\w.]|\/\d{1,2}(?!\d))/gi;
-/** A JavaScript package manager, whose `name@1.2.3.4` is a version, not a user at a host. */
-const PACKAGE_MANAGER = /\b(?:npm|npx|pnpm|yarn|bunx?)\b/;
+/**
+ * A bare IPv4 address that is not a version. Left out: an address right after
+ * a word character, `.`, `/`, `-`, `^`, `~`, or `!`; after `:` that follows a
+ * hex digit or `:` (IPv6, `::ffff:10.1.2.3`); after an operator (`==`, `>=`,
+ * `~=`, `!=`); after a comparison against a name (`pkg<2.0.0.0`, `pkg>1.0.0.0`,
+ * but not a tag's `>` as in `<host>…`); after a `v`, `ver`, or a name that
+ * ends in `version` in an assignment, key, or tag (`VER=`, `?v=`,
+ * `NODE_VERSION="`, `"version": "`, `<version>`) or after `--version`. After
+ * a user (`root@…`), a flag (`-v `), a protocol (`TCP:`), or a tag it is a host.
+ * Separators are bounded so every position is checked in constant time.
+ */
+const BARE_IPV4 =
+  /(?<![\w.\/^~!-]|[\da-f:]:|[=<>~!]=|[\w"'\]]<|(?<!<[\w-]{0,63})[\w"'\]]>|\bv(?:er)?[=:]["']?|version[_"']{0,3}\s{0,3}[=:>]\s{0,3}["']?|-version\s{1,3})(\d{1,3}(?:\.\d{1,3}){3})(?![\w.])/gi;
+/** A JavaScript package manager run as a command, whose `name@1.2.3.4` is a version, not a user at a host. */
+const PACKAGE_MANAGER = /(?:^|[\s;&|(])(?:npm|npx|pnpm|yarn|bunx?)\s/;
+/** At most this many addresses are read from one line; facts keep 16. */
+const MAX_LINE_ADDRESSES = 64;
 
-/** The bare IPv4 addresses on a line that are not versions, every octet at most 255. */
+/**
+ * The bare IPv4 addresses on a line that are not versions or ranges, every
+ * octet at most 255. A prefix length after an address makes it a range only
+ * when the address is the range's start (`10.0.0.0/8`, `192.168.1.0/24`);
+ * otherwise it is a host and a path (`45.9.148.21/1`), as with `/32`.
+ */
 function bareIpv4s(line: string): string[] {
   const out: string[] = [];
   const packages = PACKAGE_MANAGER.test(line);
   for (const match of line.matchAll(BARE_IPV4)) {
+    if (out.length === MAX_LINE_ADDRESSES) break;
     if (packages && line[match.index - 1] === '@') continue;
-    if (match[1].split('.').every((octet) => Number(octet) <= 255)) out.push(match[1]);
+    const octets = match[1].split('.').map(Number);
+    if (!octets.every((octet) => octet <= 255)) continue;
+    const prefix = /^\/(\d{1,2})(?!\d)/.exec(line.slice(match.index + match[1].length, match.index + match[1].length + 4));
+    if (prefix !== null && Number(prefix[1]) < 32) {
+      const value = octets.reduce((sum, octet) => sum * 256 + octet, 0);
+      if (value % 2 ** (32 - Number(prefix[1])) === 0) continue;
+    }
+    out.push(match[1]);
   }
   return out;
 }

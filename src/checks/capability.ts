@@ -206,55 +206,58 @@ interface QuotedStrings {
   endOf: Map<number, number>;
 }
 
+const QUOTES = ['"', "'", '`'];
+
 /**
  * Read a line's quoted strings in one pass, left to right: a `"`, `'`, or
- * backtick opens a string only outside another, a backslash inside a string
- * escapes the next character, and a string with no closing quote runs to the
- * end of the line. So an apostrophe inside a backtick string, or a quote
- * after an escaped backslash, does not move where the strings are.
+ * backtick opens a string only outside another, a backslash escapes the next
+ * character (inside a string and out), and an apostrophe inside a backtick
+ * string does not move where the strings are. A quote that never closes
+ * (`/'/`, `don't` in a comment, Ruby's `?'`) opens no string: from it on, that
+ * quote is read as a plain character, so at most three passes are made.
  */
 function quotedStrings(line: string): QuotedStrings {
   const around = new Int32Array(line.length).fill(-1);
   const endOf = new Map<number, number>();
-  let open = -1;
-  for (let k = 0; k < line.length; k++) {
-    const ch = line[k];
-    if (open === -1) {
-      if (ch === '"' || ch === "'" || ch === '`') {
-        open = k;
-        around[k] = k;
+  const stray = new Set<string>();
+  let from = 0;
+  for (;;) {
+    let open = -1;
+    for (let k = from; k < line.length; k++) {
+      const ch = line[k];
+      if (open === -1) {
+        if (ch === '\\') k++;
+        else if (QUOTES.includes(ch) && !stray.has(ch)) {
+          open = k;
+          around[k] = k;
+        }
+        continue;
       }
-      continue;
+      around[k] = open;
+      if (ch === '\\') {
+        if (k + 1 < line.length) around[k + 1] = open;
+        k++;
+      } else if (ch === line[open]) {
+        endOf.set(open, k + 1);
+        open = -1;
+      }
     }
-    around[k] = open;
-    if (ch === '\\') {
-      if (k + 1 < line.length) around[k + 1] = open;
-      k++;
-    } else if (ch === line[open]) {
-      endOf.set(open, k + 1);
-      open = -1;
-    }
+    if (open === -1) break;
+    // No closing quote: read this quote as a character and go on from it.
+    stray.add(line[open]);
+    around.fill(-1, open);
+    from = open + 1;
   }
-  if (open !== -1) endOf.set(open, line.length);
   return { around, endOf };
 }
-
-/** At most this many download matches on one line are read as separate spans; the rest of the line is one more. */
-const MAX_TEXT_SPANS = 64;
 
 /** Every span on the line where `rule` matches, for a line whose downloads read as text. */
 function downloadSpans(rule: LineRule, line: string, strings: QuotedStrings): Array<[number, number]> {
   if (rule.pattern === undefined) return [[0, line.length]];
-  const spans: Array<[number, number]> = [];
   const flags = rule.pattern.flags.includes('g') ? rule.pattern.flags : `${rule.pattern.flags}g`;
-  for (const match of line.matchAll(new RegExp(rule.pattern.source, flags))) {
-    if (spans.length === MAX_TEXT_SPANS) {
-      spans.push([match.index, line.length]);
-      break;
-    }
-    spans.push(textSpan(line, strings, match.index, match.index + match[0].length));
-  }
-  return spans;
+  return [...line.matchAll(new RegExp(rule.pattern.source, flags))].map((match) =>
+    textSpan(line, strings, match.index, match.index + match[0].length),
+  );
 }
 
 /**
@@ -272,10 +275,19 @@ function textSpan(line: string, strings: QuotedStrings, start: number, end: numb
   return [start, urlEnd];
 }
 
-/** The line with each span replaced by spaces, so what is left keeps its positions. */
+/** The line with each span replaced by spaces, so what is left keeps its positions. Linear in the line and the spans. */
 function blankSpans(line: string, spans: ReadonlyArray<[number, number]>): string {
-  let out = line;
-  for (const [start, end] of spans) out = out.slice(0, start) + ' '.repeat(end - start) + out.slice(end);
+  const depth = new Int32Array(line.length + 1);
+  for (const [start, end] of spans) {
+    depth[start]++;
+    depth[end]--;
+  }
+  let out = '';
+  let covered = 0;
+  for (let k = 0; k < line.length; k++) {
+    covered += depth[k];
+    out += covered > 0 ? ' ' : line[k];
+  }
   return out;
 }
 
@@ -475,7 +487,8 @@ export function declaredTools(text: string, frontmatter: Record<string, string> 
   else if (typeof value === 'number' || typeof value === 'boolean') yaml = String(value);
   else if (Array.isArray(value)) {
     odd = value.some((item) => typeof item !== 'string');
-    yaml = value.flatMap(itemNames).join(', ');
+    // An empty list grants no tool, as the tolerant parser's `[]` does.
+    yaml = value.length === 0 ? '[]' : value.flatMap(itemNames).join(', ');
   } else if (value !== null) odd = true;
   // A list with items that are not strings is reported; its tolerant reading, which keeps those
   // items' text (`- [Bash]`), is kept when there is one, so no tool drops out of the grant.

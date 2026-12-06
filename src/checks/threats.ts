@@ -2515,10 +2515,11 @@ const POOL_DOMAIN = '(?:minexmr|supportxmr|moneroocean|nanopool|2miners|f2pool|h
 const MINER_POOL = new RegExp(`stratum\\+(?:tcp|ssl|tls)://|\\b${POOL_DOMAIN}\\b`, 'i');
 /**
  * Mining-pool hosts on a line: a `stratum+…://` host (after any `user:pass@`,
- * up to its last `@`) or a known pool domain with its subdomains.
+ * up to its last `@` before a space, quote, `,`, `?`, `#`, or `/`) or a known
+ * pool domain with its subdomains.
  */
 const MINER_HOST = new RegExp(
-  `stratum\\+(?:tcp|ssl|tls)://(?:[^/\\s]{0,1024}@)?([A-Za-z0-9.-]{1,253})|\\b((?:[A-Za-z0-9-]{1,63}\\.){0,8}${POOL_DOMAIN})\\b`,
+  `stratum\\+(?:tcp|ssl|tls)://(?:[^/\\s"'\`,?#]{0,1024}@)?([A-Za-z0-9.-]{1,253})|\\b((?:[A-Za-z0-9-]{1,63}\\.){0,8}${POOL_DOMAIN})\\b`,
   'gi',
 );
 

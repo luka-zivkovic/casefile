@@ -410,6 +410,28 @@ no longer takes the place of a later download in the same file that runs
 patterns bound their labels, so a long run of `a-a-a-…` no longer costs
 time quadratic in the line's length.
 
+A sixth independent review reproduced seven regressions of those fixes,
+fixed in the commit that follows it. Casefile now:
+
+- reads a prefix length as a range only from the range's start
+  (`10.0.0.0/8`), so `wget 45.9.148.21/1` keeps its host and a lock's
+  capability diff shows a changed address again;
+- reads a quote that never closes (`/'/`, `don't` in a comment, Ruby's
+  `?'`) and a quote after a backslash as characters, so they no longer
+  open a string that hides the real call after them;
+- stops pool credentials at a quote, comma, query, or fragment, so a
+  password or rig id written later on the line is not read as the pool;
+- reads every download that reads as text on a line, with no cap, and
+  blanks them in time linear in the line;
+- reads a version from its context: `VER=`, `v=`, `<version>`, `--version`,
+  a comparison against a name (`pkg<2.0.0.0`), and a name ending in
+  `version` only in an assignment, key, or tag, so `$SERVER_VERSION
+  45.9.148.21` keeps its host. A protocol prefix (`TCP:45.9.148.21`) is a
+  host, an IPv6 part (`::ffff:10.1.2.3`) is not, and `@` hides a version
+  only on a line that runs a JavaScript package manager as a command.
+
+A lone-CR agent with `tools: []` now gets the same entry as with LF.
+
 Known limits that remain:
 
 - Subjects name files, so a rename reads as one entry removed and another
@@ -434,9 +456,13 @@ Known limits that remain:
   environment variables in a server's configuration (`NODE_OPTIONS`,
   `LD_PRELOAD`), are not read.
 - An address-shaped number with no version marker before it (`build
-  10.0.1.5`, an OID) is read as an address, and so is one after `@` on a
-  line that does not run a JavaScript package manager (`pip install
-  pkg@1.2.3.4` is rare, but it would read as a host).
+  10.0.1.5`, an OID, a four-part version after a flag such as
+  `./install -v 1.2.3.4`) is read as an address, and so is one after `@`
+  on a line that does not run a JavaScript package manager. A flag cannot
+  tell a version (`-v 1.2.3.4`) from a verbose host (`nc -v 45.9.148.21`),
+  so it is read as the host.
+- An address after a port (`curl --resolve example.com:443:45.9.148.21`)
+  is not read.
 - Addresses and hosts written in prose that a network-call line holds (one
   official plugin's security guidance names `127.0.0.1`) are listed.
 - Lock validation checks form, not facts: evidence is not cross-checked
