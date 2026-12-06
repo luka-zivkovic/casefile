@@ -30,7 +30,7 @@ import { frontmatterValue } from '../yaml-subset.js';
 import type { Finding, MarketplaceEntryRef } from '../types.js';
 import { isBinaryFile, VENDORED_DIRS, type WalkEntry } from '../walk.js';
 import { isBroadToolGrant, scanText } from './capability.js';
-import { matcherBreadth, networkFact, toolNames, urlTarget, withCapability, type CapabilityFact } from '../capabilities.js';
+import { literalUrls, matcherBreadth, networkFact, toolNames, urlTarget, withCapability, type CapabilityFact } from '../capabilities.js';
 import { finding, readTextChecked, relTo, type CheckContext } from './context.js';
 import { fetchName, runtimeFetches } from './runtime-fetch.js';
 
@@ -163,11 +163,13 @@ function hookActions(value: unknown): HookAction[] {
         continue;
       }
       if (!isRecord(node)) continue;
-      const matcher = typeof node['matcher'] === 'string' ? node['matcher'] : inherited;
+      // Only a group (an object with a `hooks` list) sets the matcher; a `matcher` key inside an action is not read.
+      const group = Array.isArray(node['hooks']);
+      const matcher = group && typeof node['matcher'] === 'string' ? node['matcher'] : inherited;
       const where = matcher === undefined ? { event } : { event, matcher };
       if (typeof node['command'] === 'string') out.push({ ...where, command: node['command'] });
       else if (typeof node['url'] === 'string') out.push({ ...where, url: node['url'] });
-      if (Array.isArray(node['hooks'])) stack.push([node['hooks'], matcher]);
+      if (group) stack.push([node['hooks'], matcher]);
     }
   };
   for (const [event, matchers] of Object.entries(events)) visit(event, matchers);
@@ -195,9 +197,22 @@ function hostOf(url: string): { host: string; plaintext: boolean } {
   }
 }
 
+/**
+ * `*`, or `Bash` with no scope or a wildcard scope (`Bash()`, `Bash(*)`,
+ * `Bash(:*)`, `Bash(*:*)`), with any spacing. Written without regular
+ * expression backtracking so a long rule stays linear.
+ */
 function isBroadPermission(rule: string): boolean {
-  return /^\s*\*\s*$/.test(rule) || /^\s*Bash\s*(\(\s*\*?\s*(:\s*\*\s*)?\))?\s*$/.test(rule);
+  const text = rule.trim();
+  if (text === '*') return true;
+  if (!text.startsWith('Bash')) return false;
+  const rest = text.slice(4).trimStart();
+  if (rest === '') return true;
+  if (rest[0] !== '(' || !rest.endsWith(')')) return false;
+  return WILDCARD_SCOPES.has(rest.slice(1, -1).replace(/\s+/g, ''));
 }
+
+const WILDCARD_SCOPES = new Set(['', '*', ':*', '*:*']);
 
 function describeRemote(source: Record<string, unknown>): string {
   const kind = String(source['source']);
@@ -485,7 +500,9 @@ class SurfaceScan {
   }
 
   /** `fallbackLine` locates a value that is not written literally (a YAML escape or block scalar). */
-  private hooks(value: unknown, rel: string, text: string, origin: string, fallbackLine?: number): void {
+  /** `scope` names the plugin when several share the file (inline hooks in a marketplace). */
+  private hooks(value: unknown, rel: string, text: string, origin: string, fallbackLine?: number, scope?: string): void {
+    const subject = (event: string) => (scope === undefined ? `${event} @ ${rel}` : `${event} @ ${rel} (${scope})`);
     for (const action of hookActions(value)) {
       if (action.command !== undefined) {
         const line = this.locate(text).json(action.command) ?? fallbackLine;
@@ -498,7 +515,11 @@ class SurfaceScan {
               rel,
               line,
             ),
-            { kind: 'hook', subject: `${action.event} @ ${rel}`, attributes: { matcher: matcherBreadth(action.matcher), action: 'command' } },
+            {
+              kind: 'hook',
+              subject: subject(action.event),
+              attributes: { matcher: matcherBreadth(action.matcher), action: 'command', command: action.command },
+            },
           ),
         );
         this.command(action.command, rel, `${action.event} hook command`, line);
@@ -515,7 +536,7 @@ class SurfaceScan {
             ),
             {
               kind: 'hook',
-              subject: `${action.event} @ ${rel}`,
+              subject: subject(action.event),
               attributes: { matcher: matcherBreadth(action.matcher), action: 'url', host: urlTarget(action.url).host },
             },
             networkFact(action.url),
@@ -537,8 +558,9 @@ class SurfaceScan {
     this.hooks(doc.value, rel, doc.text, origin);
   }
 
-  private servers(value: unknown, kind: ServerKind, rel: string, text: string, fallbackLine?: number): void {
+  private servers(value: unknown, kind: ServerKind, rel: string, text: string, fallbackLine?: number, scope?: string): void {
     const label = kind === 'mcp' ? 'MCP server' : 'LSP server';
+    const subject = (name: string) => `${kind} ${JSON.stringify(name)} @ ${rel}${scope === undefined ? '' : ` (${scope})`}`;
     for (const [name, cfg] of Object.entries(serversIn(value, kind))) {
       if (!isRecord(cfg)) continue;
       if (typeof cfg['command'] === 'string') {
@@ -559,9 +581,11 @@ class SurfaceScan {
             ),
             {
               kind: 'server',
-              subject: `${kind} ${JSON.stringify(name)} @ ${rel}`,
-              attributes: { launch: 'command', program: path.posix.basename(cfg['command'].replace(/\\/g, '/')) || cfg['command'], fetch },
+              subject: subject(name),
+              attributes: { launch: 'command', program: cfg['command'], fetch, command: shown },
             },
+            // A URL in the arguments is an endpoint the server is pointed at.
+            ...literalUrls(shown).map(networkFact).filter((fact) => fact.subject !== 'unknown'),
           ),
         );
         this.findings.push(...scanText(argv.join(' '), rel, `${label} "${name}" command`, 'shell', line));
@@ -580,7 +604,7 @@ class SurfaceScan {
             ),
             {
               kind: 'server',
-              subject: `${kind} ${JSON.stringify(name)} @ ${rel}`,
+              subject: subject(name),
               attributes: { launch: 'url', host: target.host, transport: target.transport },
             },
             networkFact(cfg['url']),
@@ -613,7 +637,7 @@ class SurfaceScan {
       this.findings.push(
         withCapability(
           finding('capability/settings-command', 'warning', `settings ${key} runs a command automatically: ${preview(command)}`, rel, line),
-          { kind: 'shell', subject: `settings ${key} @ ${rel}`, attributes: { action: 'command' } },
+          { kind: 'shell', subject: `settings ${key} @ ${rel}`, attributes: { action: 'command', command } },
         ),
       );
       this.command(command, rel, `settings ${key} command`, line);
@@ -667,15 +691,16 @@ class SurfaceScan {
   }
 
   /** Components declared by a plugin manifest or a marketplace entry, inline or by path. */
-  private components(value: Record<string, unknown>, baseDir: string | undefined, rel: string, text: string, origin: string): void {
+  /** `scope` names the plugin when inline declarations of several plugins share `rel`. */
+  private components(value: Record<string, unknown>, baseDir: string | undefined, rel: string, text: string, origin: string, scope?: string): void {
     const hooks = value['hooks'];
-    if (isRecord(hooks)) this.hooks(hooks, rel, text, `${origin} hooks`);
+    if (isRecord(hooks)) this.hooks(hooks, rel, text, `${origin} hooks`, undefined, scope);
     else if (baseDir !== undefined) {
       for (const p of pathList(hooks, baseDir)) for (const target of this.component(baseDir, p, rel, 'hooks')) this.hookFile(target, `${origin} hooks`);
     }
     for (const kind of ['mcp', 'lsp'] as const) {
       const declared = value[kind === 'mcp' ? 'mcpServers' : 'lspServers'];
-      if (isRecord(declared)) this.servers({ [kind === 'mcp' ? 'mcpServers' : 'lspServers']: declared }, kind, rel, text);
+      if (isRecord(declared)) this.servers({ [kind === 'mcp' ? 'mcpServers' : 'lspServers']: declared }, kind, rel, text, undefined, scope);
       else if (baseDir !== undefined) {
         for (const p of pathList(declared, baseDir)) {
           for (const target of this.component(baseDir, p, rel, kind === 'mcp' ? 'mcpServers' : 'lspServers')) {
@@ -724,7 +749,7 @@ class SurfaceScan {
               rel,
               line,
             ),
-            { kind: 'shell', subject: `package.json ${name} script @ ${rel}`, attributes: { action: 'command' } },
+            { kind: 'shell', subject: `package.json ${name} script @ ${rel}`, attributes: { action: 'command', command } },
           ),
         );
       }
@@ -822,7 +847,7 @@ class SurfaceScan {
               rel,
               line,
             ),
-            { kind: 'shell', subject: `marketplace ${label} source command`, attributes: { action: 'command' } },
+            { kind: 'shell', subject: `marketplace ${label} source command`, attributes: { action: 'command', command: source.command } },
           ),
           finding(
             'scan/marketplace-source-remote',
@@ -847,7 +872,7 @@ class SurfaceScan {
         break;
     }
     const baseDir = source.kind === 'local' ? source.dir : undefined;
-    this.components(entry.value, baseDir, MARKETPLACE_MANIFEST, text, 'marketplace entry');
+    this.components(entry.value, baseDir, MARKETPLACE_MANIFEST, text, 'marketplace entry', label);
   }
 
   /** Hooks, MCP servers, and permission modes declared in a skill's, command's, or agent's frontmatter. */
@@ -901,25 +926,22 @@ class SurfaceScan {
     const text = readTextChecked(entry, this.findings);
     if (text === null) return;
     if (kind !== 'agent') {
-      let first = true;
+      let first: Finding | undefined;
       for (const match of text.matchAll(/!`([^`\r\n]+)`/g)) {
         const line = this.locate(text).lineAt(match.index ?? 0);
         const label = kind === 'command' ? 'slash command' : 'skill';
-        if (first) {
-          this.findings.push(
-            withCapability(
-              finding(
-                'capability/command-shell-preprocess',
-                'warning',
-                `${label} runs a shell command when it is invoked: ${preview(match[1])}`,
-                rel,
-                line,
-              ),
-              { kind: 'shell', subject: `! shell steps @ ${rel}`, attributes: { action: 'command' } },
-            ),
+        if (first === undefined) {
+          first = finding(
+            'capability/command-shell-preprocess',
+            'warning',
+            `${label} runs a shell command when it is invoked: ${preview(match[1])}`,
+            rel,
+            line,
           );
-          first = false;
+          this.findings.push(first);
         }
+        // One finding per file; every step's command is part of its manifest entry.
+        withCapability(first, { kind: 'shell', subject: `! shell steps @ ${rel}`, attributes: { action: 'command', command: match[1] } });
         this.command(match[1], rel, `${label} shell step`, line);
       }
     }

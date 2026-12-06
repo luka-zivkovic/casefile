@@ -162,13 +162,15 @@ It also compares the capability manifest recorded in the lock with the current o
 ```text
 casefile verify: drift detected
 ...
-- capabilities: 1 added, 0 removed, 2 widened, 0 changed, 0 narrowed
+- capabilities: 2 added, 0 removed, 3 widened, 0 changed, 0 narrowed
   added: server mcp "extra" @ .mcp.json (host: 198.51.100.7; launch: url; transport: plaintext)
+  added: network 198.51.100.7 (address: ip; transport: plaintext)
   widened: hook PreToolUse @ hooks/hooks.json: matcher specific → all
+  widened: server mcp "fetcher" @ .mcp.json: command npx -y some-mcp@1.2.3 → npx -y some-mcp@latest; fetch pinned → unpinned
   widened: runtime-fetch npx some-mcp: pin pinned → unpinned; version @1.2.3 → @latest
 ```
 
-Any byte change still fails `verify` with exit code 1; the capability classes are evidence attached to that failure (`drift.capabilities` in `--json`), so CI can route a content-only update to a quick re-lock and a widened one to a security owner. An unchanged manifest does not prove an update is safe: the manifest only holds what static analysis observed.
+Any byte change still fails `verify` with exit code 1; the capability classes are evidence attached to that failure (`drift.capabilities` in `--json`), so CI can route a content-only update to a quick re-lock and a widened one to a security owner. An unchanged manifest does not prove an update is safe: the manifest only holds what static analysis observed. A lock whose manifest is not in the canonical form Casefile writes (sorted, nothing repeated), names an attribute Casefile does not write, or holds control characters is invalid (exit code 2), and error messages are sanitized like report text.
 
 ### The capability manifest
 
@@ -176,18 +178,29 @@ Any byte change still fails `verify` with exit code 1; the capability classes ar
 
 | Kind | Subject | Attributes |
 |---|---|---|
-| `hook` | event and declaring file | `matcher` (`specific` < `all`), `action` (`command`, `url`), `host` |
-| `server` | MCP or LSP server name and declaring file | `launch`, `program`, `fetch` (`none` < `pinned` < `unpinned`), `host`, `transport` |
-| `shell` | tool grant, `!` steps, settings command, install script, permission mode | `breadth` (`scoped` < `unscoped` < `inherited`), `tools`, `mode`, `action` |
+| `hook` | event and declaring file, plus the plugin for inline hooks in a marketplace | `matcher` (`specific` < `all`), `action` (`command`, `url`), `command`, `host`, `occurrences` |
+| `server` | MCP or LSP server name and declaring file, plus the plugin for inline servers in a marketplace | `launch`, `program`, `command`, `fetch` (`none` < `pinned` < `unpinned`), `host`, `transport` |
+| `shell` | tool grant, `!` steps, settings command, install script, permission mode | `breadth` (`scoped` < `unscoped` < `inherited`), `tools`, `mode`, `action`, `command` |
 | `runtime-fetch` | launcher and package, image, or marketplace plugin | `pin` (`pinned` < `unpinned`), `version`, `source` |
-| `network` | literal host, or `unknown` when the host is not written literally | `transport` (`local` < `encrypted` < `unknown` < `plaintext`), `address` |
+| `network` | literal host (from a URL, a server's arguments, or a behavior signal that contacts a host: on its line, `/dev/tcp/<host>/`, a bare IPv4 address, or the capture or tunnel service it named; on any code line of its unit, URL and `/dev/tcp` hosts), or `unknown` when the host is not written literally | `transport` (`local` < `encrypted` < `unknown` < `plaintext`), `address` |
 | `secret-read` | variable name | |
 | `write-outside` | `home directory` or `absolute path` | |
-| `persistence`, `privilege` | file | |
-| `behavior` | file | `signal` (reverse shell, download-and-execute, and the other behavior rules) |
+| `persistence`, `privilege` | file | `occurrences` |
+| `behavior` | file | `signal` (reverse shell, download-and-execute, and the other behavior rules), `occurrences` |
 | `opaque-content` | file | `reason` (binary, bytecode, encrypted archive, encoded blob, each incomplete-analysis rule, `capability-limit`) |
 
-An attribute with an order widens when its widest value moves up the order; `version`, `program`, and `source` are reported as changed; any other attribute widens when it gains a value and narrows when it loses one. Matches that are only text (a detection pattern, documentation, an example to avoid, a download string with no exec call nearby) add no entry. One finding contributes at most 64 subjects; past that its file is listed as `opaque-content` with reason `capability-limit`, and an attribute keeps at most 64 values plus a `…more` marker.
+How attributes compare:
+
+- An attribute with an order widens when its widest value moves up the order. A hook `matcher` is `all` when it is missing or empty, when any of its alternatives can match every name (`*`, `.*`, `Bash|.*`, an optional group such as `(Bash)?`), or when it does not parse as a regular expression; only a matcher key on the hook group is read.
+- `occurrences` is the number of findings behind a hook, behavior, persistence, or privilege entry. It widens when it grows, so a second hook on the same event, or a second payload in the same file, is not hidden behind an entry that already exists.
+- `version`, `program`, `source`, and `command` (the command text that runs) are reported as changed.
+- Any other attribute widens when it gains a value and narrows when it loses one.
+
+Entries follow findings. A match Casefile reads as text adds no entry: a behavior signal in a detection pattern, documentation, or an example to avoid, and a download string with no exec call nearby (with the other matches on its line). A line-rule match inside a search pattern or a list of regular expressions still has its finding, so it still adds its host or variable: a scanner that lists the hosts it looks for lists them here too.
+
+Bounds keep the manifest small. One finding contributes at most 64 subjects; past that its file is listed as `opaque-content` with reason `capability-limit`. An attribute keeps at most 64 values plus a `…more` marker. Text longer than 160 characters is cut and ends with `…#` and the first 12 hex digits of its SHA-256, so two long names stay distinct. An entry lists at most 16 evidence pointers, the first in canonical order.
+
+Subjects name files, so renaming a file reads as one entry removed and another added.
 
 ## Supported artifacts
 
@@ -228,7 +241,7 @@ Severity follows where a match sits. A behavior signal is critical in code that 
 
 In Perl, quote-like operators with any delimiter (`qx~...~`, `m{...}`, `s|a|b|`) and `/.../` matches are strings, as are Ruby percent literals (`%x(...)`) and backticks in both, so a `#` inside them does not start a comment. These are static readings. A string that reaches a runner some other way (an object attribute, a function's return value, another file) while a pattern reader also reads it, or a program's command cut apart by regex syntax placed inside it (written to a file and run later, say), is reported as a warning, not passed silently; a command-like string with no regex syntax that nothing reads as a pattern stays critical. A shell call to a function the scanner cannot see (one from a sourced file) keeps its strings, so a pattern passed to it can be critical; a function that passes its arguments to another function of the script is read without following that call, and a JavaScript regex literal that holds a bracket can end a runner call's argument list early. In JavaScript, TypeScript, Python, Ruby, Perl, and PowerShell source, the `capability/pipe-to-shell` and `capability/eval-download` line rules are warnings unless an exec call sits within two lines before or three lines after, or the command is in backticks in a Ruby or Perl script (by its extension, or by its shebang when it has none); the behavior signals still read strings. Structural and missing-resource problems are warnings.
 
-Untrusted text is sanitized before it appears in terminal output, so a scanned artifact cannot forge report lines or emit terminal escape sequences.
+Untrusted text is sanitized before it appears in terminal output (C0 and C1 controls, escape sequences, and bidirectional overrides are removed), so a scanned artifact or a lock cannot forge report lines, emit terminal escape sequences, or reorder how a line reads.
 
 ## Use it in CI
 

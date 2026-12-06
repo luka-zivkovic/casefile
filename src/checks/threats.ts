@@ -18,7 +18,7 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { literalUrls, networkFact, withCapability, type CapabilityFact } from '../capabilities.js';
+import { literalUrls, MAX_SUBJECTS_PER_FINDING, networkFact, threatNetworkFacts, withCapability, type CapabilityFact } from '../capabilities.js';
 import type { Finding, Severity } from '../types.js';
 import { isBinaryFile } from '../walk.js';
 import type { ScriptLanguage } from './capability.js';
@@ -1839,6 +1839,8 @@ interface Hit {
   ruleId: string;
   message: string;
   line: CodeLine;
+  /** What the matcher named, such as an endpoint host. */
+  detail?: string;
   /** The rule matches only with detection patterns included. */
   signatureOnly: boolean;
 }
@@ -2431,7 +2433,7 @@ function firstHit(ruleId: string, matchers: [string, Matcher][], lines: CodeLine
   if (lines.length === 0) return undefined;
   for (const [message, match] of matchers) {
     const m = match(lines);
-    if (m) return { ruleId, message: m.detail ? `${message}: ${m.detail}` : message, line: m.line, signatureOnly };
+    if (m) return { ruleId, message: m.detail ? `${message}: ${m.detail}` : message, line: m.line, detail: m.detail, signatureOnly };
   }
   return undefined;
 }
@@ -2451,6 +2453,23 @@ export function detectThreats(text: string, relFile: string, context: string, la
     if (hit) hits.push(hit);
   }
   const findings: Finding[] = [];
+  // Hosts written on any code line of a unit that contacts a host: a second payload in the
+  // same unit adds no finding, but its host still shows in the manifest.
+  let unitHosts: CapabilityFact[] | undefined;
+  const hostsOf = (ruleId: string, line: string, detail: string | undefined): CapabilityFact[] => {
+    if (!NETWORK_SIGNALS.has(ruleId)) return [];
+    if (unitHosts === undefined) {
+      // One past the per-finding subject limit is enough for the limit to show.
+      const hosts = new Map<string, CapabilityFact>();
+      for (const l of behavior) {
+        if (hosts.size > MAX_SUBJECTS_PER_FINDING) break;
+        if (!l.text.includes('://') && !l.text.includes('/dev/')) continue;
+        for (const fact of threatNetworkFacts(l.text)) if (fact.subject !== 'unknown' && !hosts.has(fact.subject)) hosts.set(fact.subject, fact);
+      }
+      unitHosts = [...hosts.values()];
+    }
+    return [...threatNetworkFacts(line, detail), ...unitHosts];
+  };
   for (const hit of hits) {
     const downgraded = hit.signatureOnly || options.mention === true || options.example === true;
     const where = hit.signatureOnly
@@ -2463,7 +2482,7 @@ export function detectThreats(text: string, relFile: string, context: string, la
     const severity: Severity = downgraded ? 'warning' : 'critical';
     const f = finding(hit.ruleId, severity, `${context} ${hit.message}${where}`, relFile, options.line ?? hit.line.n);
     // Downgraded hits are text (a detection pattern, documentation, an example), not a capability.
-    findings.push(downgraded ? f : withCapability(f, signalFact(hit.ruleId, relFile)));
+    findings.push(downgraded ? f : withCapability(f, signalFact(hit.ruleId, relFile), ...hostsOf(hit.ruleId, hit.line.text, hit.detail)));
   }
   const tunnel = tunnelEndpoint(behavior);
   if (tunnel) {
@@ -2474,10 +2493,28 @@ export function detectThreats(text: string, relFile: string, context: string, la
       relFile,
       options.line ?? tunnel.line.n,
     );
-    findings.push(options.mention || options.example ? f : withCapability(f, signalFact('capability/tunnel-endpoint', relFile)));
+    findings.push(
+      options.mention || options.example
+        ? f
+        : withCapability(f, signalFact('capability/tunnel-endpoint', relFile), ...hostsOf('capability/tunnel-endpoint', tunnel.line.text, tunnel.detail)),
+    );
   }
   return findings;
 }
+
+/** Signals that contact a host: their hit line's hosts become `network` entries. */
+const NETWORK_SIGNALS = new Set([
+  'capability/reverse-shell',
+  'capability/tunnel-connection',
+  'capability/download-execute',
+  'capability/remote-code-exec',
+  'capability/credential-exfiltration',
+  'capability/host-beacon',
+  'capability/crypto-miner',
+  'capability/drop-endpoint',
+  'capability/raw-ip-endpoint',
+  'capability/tunnel-endpoint',
+]);
 
 /** The manifest fact for a threat signal observed as behavior in `relFile`. */
 function signalFact(ruleId: string, relFile: string): CapabilityFact {

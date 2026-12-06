@@ -1,17 +1,19 @@
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import {
+  ATTRIBUTE_NAMES,
   attributeKind,
   CAPABILITY_KINDS,
   canonicalManifest,
   capabilityDriftEmpty,
   classifyCapabilityDrift,
+  MAX_EVIDENCE,
   ORDERED_ATTRIBUTES,
   type CapabilityDrift,
   type CapabilityEntry,
   type CapabilityEvidence,
 } from './capabilities.js';
-import { canonicalReportContent, canonicalizeFinding } from './report.js';
+import { canonicalReportContent, canonicalizeFinding, sanitizeText } from './report.js';
 import { INCOMPLETE_ANALYSIS_RULES, scanArtifact } from './scan.js';
 import type { ArtifactType, Finding, Report, ReportPolicy, Severity } from './types.js';
 
@@ -294,8 +296,8 @@ function parseEvidence(value: unknown, label: string): CapabilityEvidence {
   const evidence = requireRecord(value, label);
   requireKeys(evidence, ['ruleId', 'file'], ['line'], label);
   const file = requireString(evidence.file, `${label}.file`);
-  if (path.posix.isAbsolute(file) || path.win32.isAbsolute(file)) {
-    throw new LockValidationError(`${label}.file must be relative to the artifact`);
+  if (path.posix.isAbsolute(file) || path.win32.isAbsolute(file) || file.split(/[\\/]/).includes('..')) {
+    throw new LockValidationError(`${label}.file must be relative to the artifact and stay inside it`);
   }
   const parsed: CapabilityEvidence = { ruleId: requireString(evidence.ruleId, `${label}.ruleId`), file };
   if (evidence.line !== undefined) {
@@ -307,36 +309,50 @@ function parseEvidence(value: unknown, label: string): CapabilityEvidence {
   return parsed;
 }
 
+/** Manifest text as Casefile writes it: no control characters or bidirectional overrides. */
+function requireCleanText(value: unknown, label: string): string {
+  const text = requireString(value, label);
+  if (sanitizeText(text) !== text) throw new LockValidationError(`${label} holds control characters`);
+  return text;
+}
+
 function parseCapabilities(value: unknown, label: string): CapabilityEntry[] {
   if (!Array.isArray(value)) throw new LockValidationError(`${label} must be an array`);
-  const seen = new Set<string>();
-  return value.map((item, index) => {
+  const entries = value.map((item, index): CapabilityEntry => {
     const at = `${label}[${index}]`;
     const entry = requireRecord(item, at);
     requireKeys(entry, ['kind', 'subject', 'attributes', 'evidence'], [], at);
     if (typeof entry.kind !== 'string' || !KINDS.has(entry.kind)) throw new LockValidationError(`${at}.kind is invalid`);
     const kind = entry.kind as CapabilityEntry['kind'];
-    const subject = requireString(entry.subject, `${at}.subject`);
-    const key = `${kind}\0${subject}`;
-    if (seen.has(key)) throw new LockValidationError(`${at} repeats kind ${kind} and subject ${subject}`);
-    seen.add(key);
+    const subject = requireCleanText(entry.subject, `${at}.subject`);
     const rawAttributes = requireRecord(entry.attributes, `${at}.attributes`);
     const attributes: Record<string, string[]> = {};
     for (const [name, values] of Object.entries(rawAttributes)) {
-      if (!Array.isArray(values)) throw new LockValidationError(`${at}.attributes.${name} must be an array`);
-      attributes[name] = values.map((v, i) => requireString(v, `${at}.attributes.${name}[${i}]`));
-      if (attributeKind(name) === 'ordered') {
-        const order = ORDERED_ATTRIBUTES[name];
-        const unknown = attributes[name].find((v) => !order.includes(v));
-        if (unknown !== undefined) throw new LockValidationError(`${at}.attributes.${name} has unknown value ${unknown}`);
+      // Names are checked before they are quoted in an error, so the message holds no lock text.
+      if (!ATTRIBUTE_NAMES.has(name)) throw new LockValidationError(`${at}.attributes has an unknown attribute name`);
+      if (!Array.isArray(values) || values.length === 0) throw new LockValidationError(`${at}.attributes.${name} must be a non-empty array`);
+      attributes[name] = values.map((v, i) => requireCleanText(v, `${at}.attributes.${name}[${i}]`));
+      const kindOf = attributeKind(name);
+      if (kindOf === 'ordered' && attributes[name].some((v) => !ORDERED_ATTRIBUTES[name].includes(v))) {
+        throw new LockValidationError(`${at}.attributes.${name} has an unknown value`);
+      }
+      if (kindOf === 'count' && (attributes[name].length !== 1 || !/^[1-9][0-9]{0,9}$/.test(attributes[name][0]))) {
+        throw new LockValidationError(`${at}.attributes.${name} must hold one positive count`);
       }
     }
-    if (!Array.isArray(entry.evidence) || entry.evidence.length === 0) {
-      throw new LockValidationError(`${at}.evidence must be a non-empty array`);
+    if (!Array.isArray(entry.evidence) || entry.evidence.length === 0 || entry.evidence.length > MAX_EVIDENCE) {
+      throw new LockValidationError(`${at}.evidence must be an array of 1 to ${MAX_EVIDENCE} items`);
     }
     const evidence = entry.evidence.map((e, i) => parseEvidence(e, `${at}.evidence[${i}]`));
     return { kind, subject, attributes, evidence };
   });
+  // Casefile writes the manifest in canonical form: sorted, with no repeated entry, value, or evidence.
+  if (JSON.stringify(entries) !== JSON.stringify(canonicalManifest(entries))) {
+    throw new LockValidationError(`${label} is not in canonical form (sorted, with no repeated entry, value, or evidence)`);
+  }
+  const keys = new Set(entries.map((entry) => `${entry.kind}\0${entry.subject}`));
+  if (keys.size !== entries.length) throw new LockValidationError(`${label} repeats a kind and subject`);
+  return entries;
 }
 
 /** Parse, structurally validate, and authenticate a lock before it is used for any scan. */

@@ -10,8 +10,12 @@ const SEVERITY_ORDER: Record<Severity, number> = { critical: 0, warning: 1, info
 
 /** ANSI/VT escape sequences (CSI like `ESC[31m` plus two-char `ESC X` forms). */
 const ANSI_ESCAPES = /\u001B\[[0-9;?]*[ -\/]*[@-~]|\u001B[@-_]/g;
-/** Remaining C0 control chars and DEL (after newlines/tabs were collapsed). */
-const CONTROL_CHARS = /[\u0000-\u001F\u007F]/g;
+/**
+ * Remaining C0 control chars, DEL, C1 control chars (U+009B is a one-byte CSI
+ * on some terminals), and the bidirectional overrides and isolates that can
+ * reorder how a line displays.
+ */
+const CONTROL_CHARS = /[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g;
 
 function compareText(a: string, b: string): number {
   return a === b ? 0 : a < b ? -1 : 1;
@@ -24,7 +28,7 @@ function compareText(a: string, b: string): number {
  * characters are stripped.
  */
 export function sanitizeText(text: string): string {
-  return text.replace(ANSI_ESCAPES, '').replace(/[\r\n\t]+/g, ' ').replace(CONTROL_CHARS, '');
+  return text.replace(ANSI_ESCAPES, '').replace(/[\r\n\t\u2028\u2029]+/g, ' ').replace(CONTROL_CHARS, '');
 }
 
 function sanitizeFinding(f: Finding): Finding {
@@ -111,7 +115,8 @@ export function buildReport(
   policy: ReportPolicy = { source: 'none', strict: false },
 ): Report {
   // Built from the findings as the checks emitted them: their capability facts are attached to those objects.
-  const capabilities = buildManifest([...findings, ...suppressed], (text) => sanitizeText(withoutAbsoluteRoot(text, artifact.path)));
+  // Subjects and evidence come from artifact-relative text; cleaned as the findings are, so evidence matches them.
+  const capabilities = buildManifest([...findings, ...suppressed], sanitizeText);
   const sorted = sortFindings(dedupe(findings.map(sanitizeFinding)));
   const sortedSuppressed = sortFindings(dedupe(suppressed.map(sanitizeFinding)));
   const count = (s: Severity) => sorted.filter((f) => f.severity === s).length;

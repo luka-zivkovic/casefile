@@ -9,9 +9,13 @@
  *   - whether each manifest is identical across two paths and two runs.
  *
  * The harness clones repositories itself; Casefile never fetches. Nothing it
- * checks out is executed: no hooks, no install, no submodules, no LFS smudge.
- * Results are development regression evidence under ADR-0001, not public
- * claims. This file is not part of the published package.
+ * fetches is executed or checked out: no hooks, no install, no submodules, no
+ * LFS smudge. Snapshots are written from raw blobs (`ls-tree` + `cat-file`),
+ * so no attribute, filter driver, or `export-ignore` applies, and symlinks
+ * are written last. Only HTTPS remotes are fetched, and manifest-supplied
+ * paths are checked before git sees them. Results are development regression
+ * evidence under ADR-0001, not public claims. This file is not part of the
+ * published package.
  *
  * Usage:
  *   npm run build
@@ -47,24 +51,46 @@ const commitCount = Number(option('commits', '200'));
 const limit = Number(option('limit', '40'));
 const outFile = option('out');
 
-// Never run anything from the checked-out repositories.
+// Never run anything from the fetched repositories. The user's global config
+// is kept (it can hold proxy settings); no command below checks out files,
+// archives a tree, or applies attributes, so no filter driver it defines runs.
 const GIT_ENV = {
   ...process.env,
   GIT_LFS_SKIP_SMUDGE: '1',
   GIT_TERMINAL_PROMPT: '0',
   GIT_CONFIG_NOSYSTEM: '1',
+  GIT_LITERAL_PATHSPECS: '1',
 };
-const GIT_SAFE = ['-c', 'core.hooksPath=/dev/null', '-c', 'protocol.file.allow=never', '-c', 'submodule.recurse=false'];
+const GIT_SAFE = [
+  '-c', 'core.hooksPath=/dev/null',
+  '-c', 'protocol.allow=never',
+  '-c', 'protocol.https.allow=always',
+  '-c', 'submodule.recurse=false',
+];
 
 function git(cwd, args, options = {}) {
   return execFileSync('git', [...GIT_SAFE, ...args], {
     cwd,
     env: GIT_ENV,
-    encoding: 'utf-8',
-    maxBuffer: 64 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    encoding: options.encoding === null ? undefined : 'utf-8',
+    input: options.input,
+    maxBuffer: 512 * 1024 * 1024,
+    stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     timeout: options.timeout ?? 300_000,
   });
+}
+
+const HTTPS_URL = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?\/[A-Za-z0-9._~%\/@+-]*$/;
+const REPO_NAME = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+
+/** A repository-relative path from a manifest, or undefined when git could read it as an option or it leaves the tree. */
+function safeRelative(text) {
+  const rel = text.replace(/^(?:\.\/)+|\/+$/g, '');
+  if (rel === '') return '';
+  if (!/^[A-Za-z0-9._@+][A-Za-z0-9._@+\/-]*$/.test(rel)) return undefined;
+  const segments = rel.split('/');
+  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..' || seg.toLowerCase() === '.git')) return undefined;
+  return rel;
 }
 
 function slug(text) {
@@ -73,9 +99,10 @@ function slug(text) {
 
 function cloneOnce(url, dir) {
   if (fs.existsSync(path.join(dir, '.git'))) return;
+  if (!HTTPS_URL.test(url)) throw new Error('only plain HTTPS remotes are fetched');
   fs.mkdirSync(dir, { recursive: true });
   git(dir, ['init', '-q']);
-  git(dir, ['remote', 'add', 'origin', url]);
+  git(dir, ['remote', 'add', 'origin', '--', url]);
 }
 
 function fetchCommit(dir, sha) {
@@ -88,25 +115,86 @@ function fetchCommit(dir, sha) {
   git(dir, ['fetch', '-q', '--depth=1', 'origin', sha]);
 }
 
-/** Copy `subdir` of `sha` into a fresh directory, without following symlinks. */
-function snapshot(repoDir, sha, subdir, dest) {
+/** Tree entries under `subdir` at `sha`: regular files and symlinks only (submodules are skipped). */
+function treeEntries(repoDir, sha, subdir) {
+  const out = git(repoDir, ['ls-tree', '-r', '-z', '--full-tree', sha, '--', ...(subdir ? [subdir] : [])]);
+  const entries = [];
+  for (const record of out.split('\0')) {
+    if (record === '') continue;
+    const tab = record.indexOf('\t');
+    const [mode, type, oid] = record.slice(0, tab).split(' ');
+    const rel = record.slice(tab + 1);
+    if (type !== 'blob' || !/^[0-9a-f]{40,64}$/.test(oid)) continue;
+    if (mode !== '100644' && mode !== '100755' && mode !== '120000') continue;
+    const segments = rel.split('/');
+    if (rel.startsWith('/') || segments.some((seg) => seg === '' || seg === '.' || seg === '..' || seg.toLowerCase() === '.git')) {
+      throw new Error('tree holds a path that leaves the snapshot');
+    }
+    entries.push({ mode, oid, rel });
+  }
+  return entries;
+}
+
+/** Raw blob contents, read with one `cat-file --batch` per chunk (no filters or attributes apply). */
+function blobs(repoDir, oids) {
+  const contents = new Map();
+  for (let i = 0; i < oids.length; i += 500) {
+    const chunk = [...new Set(oids.slice(i, i + 500))];
+    const out = git(repoDir, ['cat-file', '--batch'], { input: chunk.join('\n') + '\n', encoding: null });
+    let at = 0;
+    for (const oid of chunk) {
+      const eol = out.indexOf(0x0a, at);
+      const [got, type, size] = out.subarray(at, eol).toString('utf-8').split(' ');
+      if (got !== oid || type !== 'blob') throw new Error(`object ${oid} is not a blob`);
+      const start = eol + 1;
+      contents.set(oid, out.subarray(start, start + Number(size)));
+      at = start + Number(size) + 1;
+    }
+  }
+  return contents;
+}
+
+/**
+ * Write `subdir` of `sha` into a fresh directory from raw blobs: files first,
+ * then symlinks, so no file is ever written through a symlink.
+ */
+function snapshot(repoDir, sha, subdir, destDir) {
+  const dest = path.resolve(destDir);
   fs.rmSync(dest, { recursive: true, force: true });
   fs.mkdirSync(dest, { recursive: true });
-  const archive = path.join(path.dirname(dest), `${path.basename(dest)}.tar`);
-  git(repoDir, ['archive', '--format=tar', `--output=${archive}`, sha, ...(subdir ? [subdir] : [])]);
-  execFileSync('tar', ['-xf', archive, '-C', dest, '--no-same-owner', '--no-same-permissions'], { stdio: 'ignore' });
-  fs.rmSync(archive, { force: true });
-  return subdir ? path.join(dest, subdir) : dest;
+  const entries = treeEntries(repoDir, sha, subdir);
+  const contents = blobs(repoDir, entries.map((e) => e.oid));
+  const target = (rel) => {
+    const abs = path.resolve(dest, rel);
+    if (!abs.startsWith(dest + path.sep)) throw new Error('tree holds a path that leaves the snapshot');
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    return abs;
+  };
+  for (const entry of entries.filter((e) => e.mode !== '120000')) {
+    fs.writeFileSync(target(entry.rel), contents.get(entry.oid), { mode: entry.mode === '100755' ? 0o755 : 0o644, flag: 'wx' });
+  }
+  for (const entry of entries.filter((e) => e.mode === '120000')) {
+    fs.symlinkSync(contents.get(entry.oid).toString('utf-8'), target(entry.rel));
+  }
+  const root = subdir ? path.join(dest, subdir) : dest;
+  if (!fs.existsSync(root) || fs.lstatSync(root).isSymbolicLink() || !fs.lstatSync(root).isDirectory()) {
+    throw new Error('plugin path is not a directory in the tree');
+  }
+  return root;
 }
 
 function remoteOf(source) {
   if (source === null || typeof source !== 'object') return undefined;
   const sha = typeof source.sha === 'string' ? source.sha : undefined;
   if (!sha || !/^[0-9a-f]{40}$/i.test(sha)) return undefined;
-  if (source.source === 'github' && typeof source.repo === 'string') return { url: `https://github.com/${source.repo}.git`, path: '', sha };
+  if (source.source === 'github' && typeof source.repo === 'string' && REPO_NAME.test(source.repo)) {
+    return { url: `https://github.com/${source.repo}.git`, path: '', sha };
+  }
   if ((source.source === 'url' || source.source === 'git') && typeof source.url === 'string') return { url: source.url, path: '', sha };
   if (source.source === 'git-subdir' && typeof source.url === 'string' && typeof source.path === 'string') {
-    return { url: source.url, path: source.path.replace(/^\.?\/+|\/+$/g, ''), sha };
+    // A path git could read as an option, or one that leaves the repository, is not replayed.
+    const rel = safeRelative(source.path);
+    return rel === undefined ? undefined : { url: source.url, path: rel, sha };
   }
   return undefined;
 }

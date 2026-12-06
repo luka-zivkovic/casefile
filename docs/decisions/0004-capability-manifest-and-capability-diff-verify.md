@@ -260,13 +260,56 @@ its recommendations and chose v1 for question 2:
   `behavior` use the file as subject, since the signals do not yet name a
   mechanism.
 - `verify` reports five lists: the three above, plus `changed` (a version,
-  program, or source changed and nothing widened) and `narrowed`.
+  program, source, or command changed and nothing widened) and `narrowed`.
 - Evidence may point to a suppressed finding: operator suppression hides a
   finding from the gate, not a capability from the inventory.
 - Bounds: one finding contributes at most 64 subjects (the file then appears
   as `opaque-content` with reason `capability-limit`); an attribute keeps 64
-  values plus a `…more` marker.
+  values plus a `…more` marker; text over 160 characters is cut and keeps a
+  12-digit SHA-256 suffix of the whole; an entry lists at most 16 evidence
+  pointers.
 - The replay harness of section 4 is `scripts/capability-replay.mjs`.
+
+**CURRENT — after the independent review (2026-12-06).** The review found
+that coarse subjects could hide an update behind an entry that already
+existed, so a manifest could stay unchanged while a new critical finding
+appeared. The build now:
+
+- counts the findings behind hook, behavior, persistence, and privilege
+  entries (`occurrences`, which widens when it grows);
+- records the `command` that runs for hooks, servers, settings commands,
+  install scripts, and `!` steps (reported as changed), and a server's full
+  `program`;
+- names the plugin in the subject of inline hooks and servers in a
+  marketplace;
+- turns hosts on the line a behavior signal matched (and URL or
+  `/dev/tcp` hosts on any code line of that unit), and URLs in a server's
+  arguments, into `network` entries;
+- reads a hook matcher as `all` when any alternative can match every name,
+  and reads the matcher only from the hook group. ASSUMPTION: Claude Code
+  tests the matcher as an unanchored regular expression against the tool or
+  source name, as its documentation describes;
+- builds the manifest with the report's sanitizer only, so evidence matches
+  the findings and the manifest does not depend on the scan path;
+- validates locks strictly (canonical form, known attribute names, no
+  control characters, evidence inside the artifact) and sanitizes error
+  messages;
+- reads long matchers, tool grants, and permission rules in linear time.
+
+Known limits that remain:
+
+- Subjects name files, so a rename reads as one entry removed and another
+  added. The replay saw this (one plugin moved its files).
+- Line-rule matches inside search patterns or regular-expression lists keep
+  their findings, so they also add hosts and variables. Excluding them would
+  change detection, which this ADR does not do.
+- A count only rises when a new finding appears. A payload added to a code
+  unit that already reports the same signal (the same script, say) adds no
+  finding, so its count stays; the hosts written on every code line of a
+  unit with a host-contacting signal are listed, so a new host still shows.
+- The harness fetches only over HTTPS and writes snapshots from raw blobs
+  (no checkout, archive, attributes, or filter drivers); a plugin whose
+  source is not a plain HTTPS git remote is not replayed.
 
 ## Consequences
 

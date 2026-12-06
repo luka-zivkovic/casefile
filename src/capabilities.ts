@@ -10,6 +10,7 @@
  * languages can hide a capability, which is why content that was not analyzed
  * stays visible as `opaque-content`.
  */
+import { createHash } from 'node:crypto';
 import type { Finding } from './types.js';
 
 export const CAPABILITY_KINDS = [
@@ -68,16 +69,52 @@ export const ORDERED_ATTRIBUTES: Readonly<Record<string, readonly string[]>> = {
   breadth: ['scoped', 'unscoped', 'inherited'],
 };
 
-/** Attributes that identify a version or a program: any change is reported as changed. */
-export const VALUE_ATTRIBUTES: ReadonlySet<string> = new Set(['program', 'source', 'version']);
+/**
+ * Attributes that identify a version, a program, or the command text that
+ * runs: any change is reported as changed.
+ */
+export const VALUE_ATTRIBUTES: ReadonlySet<string> = new Set(['command', 'program', 'source', 'version']);
+
+/**
+ * Attributes holding a count: the number of findings that support the entry,
+ * for kinds whose subject is a file or an event (a second hook on the same
+ * event, a second payload in the same file). A higher count widens the entry.
+ */
+export const COUNT_ATTRIBUTES: ReadonlySet<string> = new Set(['occurrences']);
+
+/** Kinds that carry an `occurrences` count. */
+export const COUNTED_KINDS: ReadonlySet<string> = new Set(['hook', 'persistence', 'privilege', 'behavior']);
+
+/** Every attribute name a manifest may hold; a lock with any other name is invalid. */
+export const ATTRIBUTE_NAMES: ReadonlySet<string> = new Set([
+  'action',
+  'address',
+  'breadth',
+  'command',
+  'fetch',
+  'host',
+  'launch',
+  'matcher',
+  'mode',
+  'occurrences',
+  'pin',
+  'program',
+  'reason',
+  'signal',
+  'source',
+  'tools',
+  'transport',
+  'version',
+]);
 
 /**
  * Every other attribute is a set: a new value widens the entry (a new host,
  * tool, action, or behavior signal), a lost value narrows it.
  */
-export function attributeKind(name: string): 'ordered' | 'value' | 'set' {
+export function attributeKind(name: string): 'ordered' | 'value' | 'count' | 'set' {
   if (Object.prototype.hasOwnProperty.call(ORDERED_ATTRIBUTES, name)) return 'ordered';
   if (VALUE_ATTRIBUTES.has(name)) return 'value';
+  if (COUNT_ATTRIBUTES.has(name)) return 'count';
   return 'set';
 }
 
@@ -169,13 +206,23 @@ const MAX_TEXT = 160;
 const MAX_VALUES = 64;
 /** Added to an attribute that had more values than it keeps, so the cut is visible. */
 export const MORE_VALUES = '…more';
+/**
+ * Most evidence pointers one entry lists (the first in canonical order). A
+ * host named in every file of a large artifact would otherwise list each file.
+ */
+export const MAX_EVIDENCE = 16;
 
 function compareText(a: string, b: string): number {
   return a === b ? 0 : a < b ? -1 : 1;
 }
 
+/**
+ * Cut long text to MAX_TEXT characters. The cut keeps a digest of the whole
+ * text, so two texts that share a long prefix stay distinct.
+ */
 function clip(text: string): string {
-  return text.length > MAX_TEXT ? text.slice(0, MAX_TEXT) + '…' : text;
+  if (text.length <= MAX_TEXT) return text;
+  return `${text.slice(0, MAX_TEXT)}…#${createHash('sha256').update(text).digest('hex').slice(0, 12)}`;
 }
 
 function compareEvidence(a: CapabilityEvidence, b: CapabilityEvidence): number {
@@ -215,20 +262,26 @@ export function canonicalManifest(entries: readonly CapabilityEntry[]): Capabili
 
 /**
  * Group the facts of `findings` into manifest entries. `clean` makes artifact
- * text safe and path-independent (control characters and the absolute root
- * removed); it is applied to every subject, value, and evidence path.
+ * text safe (the report's own sanitizer, so evidence paths match the
+ * findings); it is applied to every subject, value, and evidence path.
+ * Entries of COUNTED_KINDS get `occurrences`: the number of distinct findings
+ * behind them, counted before the evidence list is cut to MAX_EVIDENCE.
  */
 export function buildManifest(findings: readonly Finding[], clean: (text: string) => string): CapabilityEntry[] {
-  const entries = new Map<string, { kind: CapabilityKind; subject: string; attributes: Map<string, Set<string>>; evidence: CapabilityEvidence[] }>();
-  const add = (fact: CapabilityFact, evidence: CapabilityEvidence) => {
+  const entries = new Map<
+    string,
+    { kind: CapabilityKind; subject: string; attributes: Map<string, Set<string>>; evidence: CapabilityEvidence[]; findings: Set<string> }
+  >();
+  const add = (fact: CapabilityFact, evidence: CapabilityEvidence, findingKey: string) => {
     const subject = clip(clean(fact.subject)) || 'unknown';
     const key = entryKey(fact.kind, subject);
     let entry = entries.get(key);
     if (entry === undefined) {
-      entry = { kind: fact.kind, subject, attributes: new Map(), evidence: [] };
+      entry = { kind: fact.kind, subject, attributes: new Map(), evidence: [], findings: new Set() };
       entries.set(key, entry);
     }
     entry.evidence.push(evidence);
+    entry.findings.add(findingKey);
     for (const [name, raw] of Object.entries(fact.attributes ?? {})) {
       const values = entry.attributes.get(name) ?? new Set<string>();
       entry.attributes.set(name, values);
@@ -242,17 +295,19 @@ export function buildManifest(findings: readonly Finding[], clean: (text: string
   for (const finding of findings) {
     const evidence: CapabilityEvidence = { ruleId: finding.ruleId, file: clean(finding.file) };
     if (finding.line !== undefined) evidence.line = finding.line;
-    for (const fact of capabilityFacts(finding)) add(fact, evidence);
+    // The report keeps one finding per rule, severity, file, line, and message; occurrences count the same way.
+    const findingKey = `${finding.ruleId}\0${finding.severity}\0${evidence.file}\0${finding.line ?? ''}\0${clean(finding.message)}`;
+    for (const fact of capabilityFacts(finding)) add(fact, evidence, findingKey);
     const reason = OPAQUE_RULES[finding.ruleId];
-    if (reason !== undefined) add({ kind: 'opaque-content', subject: finding.file, attributes: { reason } }, evidence);
+    if (reason !== undefined) add({ kind: 'opaque-content', subject: finding.file, attributes: { reason } }, evidence, findingKey);
   }
   return canonicalManifest(
-    [...entries.values()].map((entry) => ({
-      kind: entry.kind,
-      subject: entry.subject,
-      attributes: Object.fromEntries([...entry.attributes].map(([name, values]) => [name, [...values]])),
-      evidence: entry.evidence,
-    })),
+    [...entries.values()].map((entry) => {
+      const evidence = canonicalManifest([{ kind: entry.kind, subject: entry.subject, attributes: {}, evidence: entry.evidence }])[0].evidence;
+      const attributes: Record<string, string[]> = Object.fromEntries([...entry.attributes].map(([name, values]) => [name, [...values]]));
+      if (COUNTED_KINDS.has(entry.kind)) attributes['occurrences'] = [String(entry.findings.size)];
+      return { kind: entry.kind, subject: entry.subject, attributes, evidence: evidence.slice(0, MAX_EVIDENCE) };
+    }),
   );
 }
 
@@ -312,10 +367,133 @@ export function lineNetworkFacts(line: string): CapabilityFact[] {
   return urls.length === 0 ? [UNKNOWN_NETWORK] : urls.map(networkFact);
 }
 
+const DEV_SOCKET = /\/dev\/(?:tcp|udp)\/([A-Za-z0-9.-]{1,253})\//g;
+const BARE_IPV4 = /(?<![\w.:/-])(\d{1,3}(?:\.\d{1,3}){3})(?![\w.])/g;
+
+/**
+ * Network facts for a line that a threat signal matched: literal URLs, a
+ * `/dev/tcp/<host>/` socket, a bare IPv4 address, or the endpoint host the
+ * signal named (`detail`). A signal that names no host gives `unknown`.
+ */
+export function threatNetworkFacts(line: string, detail?: string): CapabilityFact[] {
+  const facts = literalUrls(line).map(networkFact).filter((fact) => fact !== UNKNOWN_NETWORK);
+  const hosts = new Set(facts.map((fact) => fact.subject));
+  const add = (host: string, transport: UrlTarget['transport']) => {
+    const name = host.toLowerCase();
+    if (hosts.has(name) || hosts.size >= 16) return;
+    hosts.add(name);
+    const address = IPV4.test(name) ? 'ip' : 'name';
+    facts.push({ kind: 'network', subject: name, attributes: { transport: LOOPBACK.test(name) ? 'local' : transport, address } });
+  };
+  for (const match of line.matchAll(DEV_SOCKET)) add(match[1], 'plaintext');
+  for (const match of line.matchAll(BARE_IPV4)) {
+    if (match[1].split('.').every((octet) => Number(octet) <= 255)) add(match[1], 'unknown');
+  }
+  if (detail !== undefined && !detail.includes('://')) {
+    const host = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.){1,8}[A-Za-z]{2,63}$/.exec(detail.trim());
+    if (host) add(host[0], 'unknown');
+  }
+  return facts.length === 0 ? [UNKNOWN_NETWORK] : facts;
+}
+
 /** Hook matcher breadth: a missing, empty, or match-everything matcher fires on every event. */
 export function matcherBreadth(matcher: string | undefined): 'specific' | 'all' {
   if (matcher === undefined) return 'all';
-  return /^\s*(?:\*|\.\*|\.\+|\^\.\*\$?)?\s*$/.test(matcher) ? 'all' : 'specific';
+  return matchesEveryName(matcher) ? 'all' : 'specific';
+}
+
+const WORD_CHAR = /[A-Za-z0-9_]/;
+
+/**
+ * Whether a matcher, read as a regular expression tested against a tool or
+ * source name (ASSUMPTION: Claude Code's documented matcher semantics, not
+ * anchored), can match every name. It is specific only when each top-level
+ * alternative needs at least one literal word character outside a group, so
+ * `Bash|.*`, `*`, `(Bash)?`, and `^.*$` all count as every name. An
+ * expression that does not parse counts as every name too. One pass to pair
+ * brackets, then each character is read once more: linear in the length.
+ */
+function matchesEveryName(matcher: string): boolean {
+  const n = matcher.length;
+  // For a `(` or `[`, the index of its closing bracket.
+  const close = new Int32Array(n);
+  const open: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const ch = matcher[i];
+    if (ch === '\\') {
+      i++;
+    } else if (ch === '[') {
+      let j = i + 1;
+      if (matcher[j] === '^') j++;
+      if (matcher[j] === ']') j++;
+      while (j < n && matcher[j] !== ']') j += matcher[j] === '\\' ? 2 : 1;
+      if (j >= n) return true;
+      close[i] = j;
+      i = j;
+    } else if (ch === '(') {
+      open.push(i);
+    } else if (ch === ')') {
+      if (open.length === 0) return true;
+      close[open.pop()!] = i;
+    }
+  }
+  if (open.length > 0) return true;
+  // Ranges [start, end) whose top-level alternatives are checked.
+  const pending: Array<[number, number]> = [[0, n]];
+  while (pending.length > 0) {
+    const [start, end] = pending.pop()!;
+    let from = start;
+    for (let i = start; i <= end; i++) {
+      if (i < end && matcher[i] !== '|') {
+        if (matcher[i] === '\\') i++;
+        else if (matcher[i] === '(' || matcher[i] === '[') i = close[i];
+        continue;
+      }
+      // One alternative: [from, i).
+      let a = from;
+      let b = i;
+      from = i + 1;
+      while (a < b && matcher[a] === '^') a++;
+      while (b > a && matcher[b - 1] === '$') b--;
+      if (a === b) return true;
+      if (matcher[a] === '(' && close[a] === b - 1) {
+        if (matcher[a + 1] === '?') {
+          // `(?:…)` and `(?<name>…)` hold an expression; a lookaround matches no text of its own.
+          if (matcher[a + 2] === ':') pending.push([a + 3, b - 1]);
+          else if (matcher[a + 2] === '<' && matcher[a + 3] !== '=' && matcher[a + 3] !== '!') {
+            const gt = matcher.indexOf('>', a + 3);
+            if (gt === -1 || gt >= b - 1) return true;
+            pending.push([gt + 1, b - 1]);
+          } else return true;
+        } else {
+          pending.push([a + 1, b - 1]);
+        }
+        continue;
+      }
+      if (!needsLiteral(matcher, a, b, close)) return true;
+    }
+  }
+  return false;
+}
+
+/** Whether [a, b) needs a literal word character outside any group or class. */
+function needsLiteral(matcher: string, a: number, b: number, close: Int32Array): boolean {
+  for (let i = a; i < b; i++) {
+    const ch = matcher[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === '(' || ch === '[') {
+      i = close[i];
+      continue;
+    }
+    if (!WORD_CHAR.test(ch)) continue;
+    const next = matcher[i + 1];
+    const optional = next === '?' || next === '*' || (next === '{' && (matcher[i + 2] === '0' || matcher[i + 2] === ','));
+    if (!optional) return true;
+  }
+  return false;
 }
 
 /**
@@ -392,6 +570,12 @@ function attributeChange(name: string, expected: readonly string[], actual: read
     case 'value':
       direction = before.join('\0') === after.join('\0') ? undefined : 'changed';
       break;
+    case 'count': {
+      const a = Number(before[0] ?? 0);
+      const b = Number(after[0] ?? 0);
+      direction = b > a ? 'widened' : b < a ? 'narrowed' : undefined;
+      break;
+    }
     case 'set': {
       const old = new Set(before);
       const now = new Set(after);

@@ -349,22 +349,38 @@ describe('casefile CLI', () => {
     expect(text.stdout).toContain('  added: network example.com (address: name; transport: encrypted)');
     expect(text.stdout).toContain('an unchanged list does not prove the update is safe');
 
-    const forged = JSON.parse(fs.readFileSync(lockFile, 'utf-8'));
-    forged.snapshot.capabilities.push({
-      kind: 'network',
-      subject: 'gone.example\u001b[2J\nFAKE LINE',
-      attributes: {},
-      evidence: [{ ruleId: 'capability/network-call', file: 'x.sh' }],
-    });
+    const clean = fs.readFileSync(lockFile, 'utf-8');
     const { canonicalLockContent } = await import('../src/lock.js');
     const { createHash } = await import('node:crypto');
-    const { digest: _ignored, ...body } = forged;
-    forged.digest.digest = createHash('sha256').update(canonicalLockContent(body)).digest('hex');
-    fs.writeFileSync(lockFile, JSON.stringify(forged));
-    const escaped = run(['verify', dir, '--lock', lockFile]);
-    expect(escaped.status).toBe(1);
-    expect(escaped.stdout).toContain('  removed: network gone.example FAKE LINE');
-    expect(escaped.stdout).not.toContain('\u001b');
+    const forge = (mutate: (lock: any) => void) => {
+      const forged = JSON.parse(clean);
+      mutate(forged);
+      const { digest: _ignored, ...body } = forged;
+      forged.digest.digest = createHash('sha256').update(canonicalLockContent(body)).digest('hex');
+      fs.writeFileSync(lockFile, JSON.stringify(forged));
+      return run(['verify', dir, '--lock', lockFile]);
+    };
+    const entry = (subject: string) => ({
+      kind: 'network',
+      subject,
+      attributes: { transport: ['encrypted'] },
+      evidence: [{ ruleId: 'capability/network-call', file: 'x.sh' }],
+    });
+    const removed = forge((lock) => lock.snapshot.capabilities.push(entry('gone.example')));
+    expect(removed.status).toBe(1);
+    expect(removed.stdout).toContain('  removed: network gone.example (transport: encrypted)');
+    // Lock text that could drive the terminal is refused, and the refusal itself is sanitized.
+    for (const mutate of [
+      (lock: any) => lock.snapshot.capabilities.push(entry('gone.example\u001b[2J\nFAKE LINE')),
+      (lock: any) => (lock.snapshot['\u001b]0;title\u0007X'] = 1),
+    ]) {
+      const refused = forge(mutate);
+      expect(refused.status).toBe(2);
+      expect(refused.stderr).toContain('casefile: invalid lock:');
+      expect(refused.stderr).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f]/);
+      expect(refused.stderr.trim().split('\n')).toHaveLength(1);
+    }
+    fs.writeFileSync(lockFile, clean);
 
     const tampered = JSON.parse(fs.readFileSync(lockFile, 'utf-8'));
     tampered.reportIdentity.digest = '0'.repeat(64);

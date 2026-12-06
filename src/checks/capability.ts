@@ -229,6 +229,8 @@ export function scanText(
     // A pipe-to-shell / eval-download match on THIS line subsumes the generic
     // network-call rule for THIS line only (other lines still report freely).
     let networkSubsumedHere = false;
+    // A download on this line that reads as text: the line's other matches add no facts either.
+    let textHere = false;
     for (const rule of LINE_RULES) {
       if (rule.ruleId === 'capability/network-call' && networkSubsumedHere) continue;
       if (!(rule.matcher ? rule.matcher(current) : rule.pattern!.test(current))) continue;
@@ -237,6 +239,7 @@ export function scanText(
         SHELL_DOWNLOAD_RULES.has(rule.ruleId) &&
         !(dialect !== undefined && BACKTICK_COMMAND.test(current)) &&
         !lines.slice(Math.max(0, i - EXEC_WINDOW_BEFORE), i + EXEC_WINDOW_AFTER + 1).some((l) => EXEC_SINK.test(l));
+      if (textOnly) textHere = true;
       if (!seen.has(rule.ruleId)) {
         seen.add(rule.ruleId);
         // Only the line that reports the download hides the plain network-call finding.
@@ -254,7 +257,7 @@ export function scanText(
       // A download that only appears as text is not a capability; neither is a
       // rule whose reported finding was text, since its evidence would not hold.
       const target = reported.get(rule.ruleId);
-      if (!textOnly && target) withCapability(target, ...lineFacts(rule.ruleId, current, relFile));
+      if (!textHere && target) withCapability(target, ...lineFacts(rule.ruleId, current, relFile));
     }
   }
   findings.push(...detectThreats(text, relFile, context, language, line === undefined ? { dialect } : { line, dialect }));
@@ -312,7 +315,31 @@ function isScriptFile(abs: string, rel: string): boolean {
 
 /** True when a tool list grants unscoped shell access or every tool. */
 export function isBroadToolGrant(tools: string): boolean {
-  return /(^|\s|,)["']?\*["']?(\s|,|$)/.test(tools) || /\bBash\b(?!\s*\((?!\s*\*?\s*\)))/.test(tools);
+  return /(^|\s|,)["']?\*["']?(\s|,|$)/.test(tools) || hasUnscopedBash(tools);
+}
+
+const ASCII_WORD = /[A-Za-z0-9_]/;
+const SPACE = /\s/;
+
+/**
+ * `Bash` as a whole word, with no scope after it or an empty or `*` scope
+ * (`Bash`, `Bash()`, `Bash( * )`). Scans each occurrence once instead of
+ * using a lookahead that backtracks over long runs of spaces.
+ */
+function hasUnscopedBash(tools: string): boolean {
+  for (let at = tools.indexOf('Bash'); at !== -1; at = tools.indexOf('Bash', at + 4)) {
+    if (at > 0 && ASCII_WORD.test(tools[at - 1])) continue;
+    let i = at + 4;
+    if (i < tools.length && ASCII_WORD.test(tools[i])) continue;
+    while (i < tools.length && SPACE.test(tools[i])) i++;
+    if (tools[i] !== '(') return true;
+    i++;
+    while (i < tools.length && SPACE.test(tools[i])) i++;
+    if (tools[i] === '*') i++;
+    while (i < tools.length && SPACE.test(tools[i])) i++;
+    if (tools[i] === ')') return true;
+  }
+  return false;
 }
 
 export function capabilityCheck(ctx: CheckContext): Finding[] {

@@ -18,6 +18,22 @@ All notable changes to Casefile are recorded here.
   output; exit codes do not change. The text report starts with a short
   capability summary. One finding contributes at most 64 subjects, past
   which its file is listed with reason `capability-limit`.
+- The manifest does not hide an update behind an entry it already has:
+  hook, behavior, persistence, and privilege entries count their findings
+  (`occurrences`); hooks, servers, settings commands, install scripts, and
+  `!` steps carry the `command` that runs, and servers their full program;
+  inline hooks and servers in a marketplace name their plugin; hosts on the
+  line a behavior signal matched, and in a server's arguments, are `network`
+  entries; text cut at 160 characters keeps a digest of the whole. A hook
+  matcher with an alternative that matches every name (`Bash|.*`) is `all`,
+  and a `matcher` key inside a hook action is not read. An entry lists at
+  most 16 evidence pointers. Locks must hold the manifest in canonical form
+  with known attribute names and no control characters.
+- Long hook matchers, tool grants, and permission rules are read in linear
+  time (a padded `allowed-tools: Bash(` line took seconds before).
+- Error messages are sanitized like report text, and sanitizing also removes
+  C1 control characters and bidirectional overrides.
+- A quoted frontmatter key (`"tools": Bash`) is read as the key it names.
 - New `capability/agent-inherits-tools` (info): an agent with no `tools`
   field gets every tool of the session, MCP tools included.
 

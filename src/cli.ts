@@ -32,10 +32,11 @@ function shouldFail(report: Report, failOn: FailOn): boolean {
   return report.summary.critical > 0 || report.summary.warning > 0;
 }
 
+/** Error text can quote a lock or a path the user did not write: sanitized before it reaches the terminal. */
 function errorMessage(error: unknown): string {
-  if (error instanceof LockValidationError) return `invalid lock: ${error.message}`;
-  if (error instanceof DiscoveryError) return error.message;
-  return (error as Error).message;
+  if (error instanceof LockValidationError) return sanitizeText(`invalid lock: ${error.message}`);
+  if (error instanceof DiscoveryError) return sanitizeText(error.message);
+  return sanitizeText(String((error as Error)?.message ?? error));
 }
 
 const program = new Command();
@@ -85,7 +86,7 @@ program
         strict: opts.strict,
       });
     } catch (err) {
-      const message = err instanceof DiscoveryError ? err.message : `scan failed: ${(err as Error).message}`;
+      const message = err instanceof DiscoveryError ? errorMessage(err) : `scan failed: ${errorMessage(err)}`;
       console.error(`casefile: ${message}`);
       process.exitCode = 2;
       return;
@@ -124,7 +125,7 @@ program
         store.close();
       } catch (err) {
         // History persistence is best-effort; the scan result stands on its own.
-        console.error(`casefile: warning: could not record scan history: ${(err as Error).message}`);
+        console.error(`casefile: warning: could not record scan history: ${errorMessage(err)}`);
       }
     }
 
@@ -255,8 +256,8 @@ program
       const message =
         code === 'EEXIST'
           ? `refusing to overwrite existing ${target}; edit it in place or choose another directory`
-          : `could not write ${target}: ${(error as Error).message}`;
-      console.error(`casefile: ${message}`);
+          : `could not write ${target}: ${errorMessage(error)}`;
+      console.error(`casefile: ${sanitizeText(message)}`);
       process.exitCode = 2;
       return;
     }
@@ -281,7 +282,7 @@ program
       rows = store.history(inputPath);
       store.close();
     } catch (err) {
-      console.error(`casefile: ${(err as Error).message}`);
+      console.error(`casefile: ${errorMessage(err)}`);
       process.exitCode = 2;
       return;
     }
