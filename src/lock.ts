@@ -1,5 +1,16 @@
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
+import {
+  attributeKind,
+  CAPABILITY_KINDS,
+  canonicalManifest,
+  capabilityDriftEmpty,
+  classifyCapabilityDrift,
+  ORDERED_ATTRIBUTES,
+  type CapabilityDrift,
+  type CapabilityEntry,
+  type CapabilityEvidence,
+} from './capabilities.js';
 import { canonicalReportContent, canonicalizeFinding } from './report.js';
 import { INCOMPLETE_ANALYSIS_RULES, scanArtifact } from './scan.js';
 import type { ArtifactType, Finding, Report, ReportPolicy, Severity } from './types.js';
@@ -24,6 +35,8 @@ export interface CasefileLock {
     /** Includes capability/* evidence emitted by the current scanner. */
     activeFindings: Finding[];
     suppressedFindings: Finding[];
+    /** The report's capability manifest (ADR-0004), in canonical order. */
+    capabilities: CapabilityEntry[];
   };
   digest: { algorithm: 'sha256'; digest: string };
 }
@@ -65,6 +78,9 @@ export interface LockDrift {
     removed: FindingEvidence[];
     changed: ChangedFinding[];
   };
+  /** What the artifact can do now compared with the lock. Extra evidence
+   * attached to a failure; byte drift alone already fails verification. */
+  capabilities: CapabilityDrift;
 }
 
 export interface LockVerification {
@@ -134,6 +150,7 @@ export function canonicalLockContent(lock: Omit<CasefileLock, 'digest'> | Casefi
     snapshot: {
       activeFindings: sortedFindings(lock.snapshot.activeFindings),
       suppressedFindings: sortedFindings(lock.snapshot.suppressedFindings),
+      capabilities: canonicalManifest(lock.snapshot.capabilities),
     },
   });
 }
@@ -191,6 +208,7 @@ export function createLock(report: Report): CasefileLock {
       suppressedFindings: sortedFindings(
         report.suppressed.map((finding) => canonicalizeFinding(finding, report.artifact.path)),
       ),
+      capabilities: canonicalManifest(report.capabilities),
     },
     reportIdentity: { algorithm: 'sha256', digest: report.identity.digest },
   };
@@ -270,6 +288,57 @@ function parseFindings(value: unknown, label: string): Finding[] {
   return value.map((finding, index) => parseFinding(finding, `${label}[${index}]`));
 }
 
+const KINDS = new Set<string>(CAPABILITY_KINDS);
+
+function parseEvidence(value: unknown, label: string): CapabilityEvidence {
+  const evidence = requireRecord(value, label);
+  requireKeys(evidence, ['ruleId', 'file'], ['line'], label);
+  const file = requireString(evidence.file, `${label}.file`);
+  if (path.posix.isAbsolute(file) || path.win32.isAbsolute(file)) {
+    throw new LockValidationError(`${label}.file must be relative to the artifact`);
+  }
+  const parsed: CapabilityEvidence = { ruleId: requireString(evidence.ruleId, `${label}.ruleId`), file };
+  if (evidence.line !== undefined) {
+    if (!Number.isInteger(evidence.line) || (evidence.line as number) < 1) {
+      throw new LockValidationError(`${label}.line must be a positive integer`);
+    }
+    parsed.line = evidence.line as number;
+  }
+  return parsed;
+}
+
+function parseCapabilities(value: unknown, label: string): CapabilityEntry[] {
+  if (!Array.isArray(value)) throw new LockValidationError(`${label} must be an array`);
+  const seen = new Set<string>();
+  return value.map((item, index) => {
+    const at = `${label}[${index}]`;
+    const entry = requireRecord(item, at);
+    requireKeys(entry, ['kind', 'subject', 'attributes', 'evidence'], [], at);
+    if (typeof entry.kind !== 'string' || !KINDS.has(entry.kind)) throw new LockValidationError(`${at}.kind is invalid`);
+    const kind = entry.kind as CapabilityEntry['kind'];
+    const subject = requireString(entry.subject, `${at}.subject`);
+    const key = `${kind}\0${subject}`;
+    if (seen.has(key)) throw new LockValidationError(`${at} repeats kind ${kind} and subject ${subject}`);
+    seen.add(key);
+    const rawAttributes = requireRecord(entry.attributes, `${at}.attributes`);
+    const attributes: Record<string, string[]> = {};
+    for (const [name, values] of Object.entries(rawAttributes)) {
+      if (!Array.isArray(values)) throw new LockValidationError(`${at}.attributes.${name} must be an array`);
+      attributes[name] = values.map((v, i) => requireString(v, `${at}.attributes.${name}[${i}]`));
+      if (attributeKind(name) === 'ordered') {
+        const order = ORDERED_ATTRIBUTES[name];
+        const unknown = attributes[name].find((v) => !order.includes(v));
+        if (unknown !== undefined) throw new LockValidationError(`${at}.attributes.${name} has unknown value ${unknown}`);
+      }
+    }
+    if (!Array.isArray(entry.evidence) || entry.evidence.length === 0) {
+      throw new LockValidationError(`${at}.evidence must be a non-empty array`);
+    }
+    const evidence = entry.evidence.map((e, i) => parseEvidence(e, `${at}.evidence[${i}]`));
+    return { kind, subject, attributes, evidence };
+  });
+}
+
 /** Parse, structurally validate, and authenticate a lock before it is used for any scan. */
 export function validateLock(value: unknown): CasefileLock {
   const lock = requireRecord(value, 'lock');
@@ -314,7 +383,7 @@ export function validateLock(value: unknown): CasefileLock {
   }
 
   const snapshot = requireRecord(lock.snapshot, 'lock.snapshot');
-  requireKeys(snapshot, ['activeFindings', 'suppressedFindings'], [], 'lock.snapshot');
+  requireKeys(snapshot, ['activeFindings', 'suppressedFindings', 'capabilities'], [], 'lock.snapshot');
 
   const digest = requireRecord(lock.digest, 'lock.digest');
   requireKeys(digest, ['algorithm', 'digest'], [], 'lock.digest');
@@ -346,6 +415,7 @@ export function validateLock(value: unknown): CasefileLock {
     snapshot: {
       activeFindings: parseFindings(snapshot.activeFindings, 'lock.snapshot.activeFindings'),
       suppressedFindings: parseFindings(snapshot.suppressedFindings, 'lock.snapshot.suppressedFindings'),
+      capabilities: parseCapabilities(snapshot.capabilities, 'lock.snapshot.capabilities'),
     },
     digest: { algorithm: 'sha256', digest: requireHash(digest.digest, 'lock.digest.digest') },
   };
@@ -464,6 +534,10 @@ export function verifyArtifact(
       actualSnapshot.activeFindings,
       actualSnapshot.suppressedFindings,
     ),
+    capabilities: classifyCapabilityDrift(
+      canonicalManifest(lock.snapshot.capabilities),
+      canonicalManifest(report.capabilities),
+    ),
   };
   const exact =
     !drift.artifact.changed &&
@@ -473,6 +547,7 @@ export function verifyArtifact(
     !drift.reportIdentity.changed &&
     drift.findings.added.length === 0 &&
     drift.findings.removed.length === 0 &&
-    drift.findings.changed.length === 0;
+    drift.findings.changed.length === 0 &&
+    capabilityDriftEmpty(drift.capabilities);
   return { exact, lock, report, drift };
 }

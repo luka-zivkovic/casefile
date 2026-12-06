@@ -30,8 +30,9 @@ import { frontmatterValue } from '../yaml-subset.js';
 import type { Finding, MarketplaceEntryRef } from '../types.js';
 import { isBinaryFile, VENDORED_DIRS, type WalkEntry } from '../walk.js';
 import { isBroadToolGrant, scanText } from './capability.js';
+import { matcherBreadth, networkFact, toolNames, urlTarget, withCapability, type CapabilityFact } from '../capabilities.js';
 import { finding, readTextChecked, relTo, type CheckContext } from './context.js';
-import { runtimeFetches } from './runtime-fetch.js';
+import { fetchName, runtimeFetches } from './runtime-fetch.js';
 
 const INSTALL_SCRIPTS = new Set(['preinstall', 'install', 'postinstall', 'prepare']);
 const SETTINGS_COMMAND_KEYS = ['apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport', 'otelHeadersHelper'];
@@ -141,6 +142,8 @@ function pathList(value: unknown, baseDir?: string): string[] {
 
 interface HookAction {
   event: string;
+  /** The `matcher` of the group the action sits in, when it has one. */
+  matcher?: string;
   command?: string;
   url?: string;
 }
@@ -152,17 +155,19 @@ function hookActions(value: unknown): HookAction[] {
   if (!isRecord(events)) return out;
   // Depth first, in order, with an explicit stack: nesting cannot exhaust the call stack.
   const visit = (event: string, root: unknown) => {
-    const stack: unknown[] = [root];
+    const stack: Array<[unknown, string | undefined]> = [[root, undefined]];
     while (stack.length > 0) {
-      const node = stack.pop();
+      const [node, inherited] = stack.pop()!;
       if (Array.isArray(node)) {
-        for (let i = node.length - 1; i >= 0; i--) stack.push(node[i]);
+        for (let i = node.length - 1; i >= 0; i--) stack.push([node[i], inherited]);
         continue;
       }
       if (!isRecord(node)) continue;
-      if (typeof node['command'] === 'string') out.push({ event, command: node['command'] });
-      else if (typeof node['url'] === 'string') out.push({ event, url: node['url'] });
-      if (Array.isArray(node['hooks'])) stack.push(node['hooks']);
+      const matcher = typeof node['matcher'] === 'string' ? node['matcher'] : inherited;
+      const where = matcher === undefined ? { event } : { event, matcher };
+      if (typeof node['command'] === 'string') out.push({ ...where, command: node['command'] });
+      else if (typeof node['url'] === 'string') out.push({ ...where, url: node['url'] });
+      if (Array.isArray(node['hooks'])) stack.push([node['hooks'], matcher]);
     }
   };
   for (const [event, matchers] of Object.entries(events)) visit(event, matchers);
@@ -447,8 +452,14 @@ class SurfaceScan {
   /** Runtime-fetch pinning findings for a shell command or an argv. */
   private fetches(command: string | string[], rel: string, context: string, line: number | undefined): void {
     for (const fetch of runtimeFetches(command)) {
+      const name = fetchName(fetch.tool, fetch.spec);
+      const fact: CapabilityFact = {
+        kind: 'runtime-fetch',
+        subject: `${fetch.tool} ${name}`,
+        attributes: { pin: fetch.pinned ? 'pinned' : 'unpinned', version: fetch.spec.slice(name.length) || 'unspecified' },
+      };
       this.findings.push(
-        fetch.pinned
+        withCapability(fetch.pinned
           ? finding(
               'supplychain/runtime-package',
               'info',
@@ -462,7 +473,7 @@ class SurfaceScan {
               `${context} fetches ${fetch.spec} via ${fetch.tool} at run time without an exact version, commit, or digest; a lock over the artifact cannot detect when that code changes`,
               rel,
               line,
-            ),
+            ), fact),
       );
     }
   }
@@ -479,24 +490,35 @@ class SurfaceScan {
       if (action.command !== undefined) {
         const line = this.locate(text).json(action.command) ?? fallbackLine;
         this.findings.push(
-          finding(
-            'capability/hook-shell-command',
-            'warning',
-            `${action.event} hook (${origin}) executes a shell command automatically: ${preview(action.command)}`,
-            rel,
-            line,
+          withCapability(
+            finding(
+              'capability/hook-shell-command',
+              'warning',
+              `${action.event} hook (${origin}) executes a shell command automatically: ${preview(action.command)}`,
+              rel,
+              line,
+            ),
+            { kind: 'hook', subject: `${action.event} @ ${rel}`, attributes: { matcher: matcherBreadth(action.matcher), action: 'command' } },
           ),
         );
         this.command(action.command, rel, `${action.event} hook command`, line);
       } else if (action.url !== undefined) {
         const { host, plaintext } = hostOf(action.url);
         this.findings.push(
-          finding(
-            'capability/hook-remote-call',
-            'warning',
-            `${action.event} hook (${origin}) sends event data to ${host}${plaintext ? ' over unencrypted HTTP' : ''}`,
-            rel,
-            this.locate(text).json(action.url) ?? fallbackLine,
+          withCapability(
+            finding(
+              'capability/hook-remote-call',
+              'warning',
+              `${action.event} hook (${origin}) sends event data to ${host}${plaintext ? ' over unencrypted HTTP' : ''}`,
+              rel,
+              this.locate(text).json(action.url) ?? fallbackLine,
+            ),
+            {
+              kind: 'hook',
+              subject: `${action.event} @ ${rel}`,
+              attributes: { matcher: matcherBreadth(action.matcher), action: 'url', host: urlTarget(action.url).host },
+            },
+            networkFact(action.url),
           ),
         );
       }
@@ -524,26 +546,44 @@ class SurfaceScan {
         const argv = [cfg['command'], ...args];
         const line = this.locate(text).json(cfg['command']) ?? fallbackLine;
         const shown = argv.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(' ');
+        const fetched = runtimeFetches(argv);
+        const fetch = fetched.length === 0 ? 'none' : fetched.every((f) => f.pinned) ? 'pinned' : 'unpinned';
         this.findings.push(
-          finding(
-            kind === 'mcp' ? 'capability/mcp-server-command' : 'capability/lsp-server-command',
-            'warning',
-            `${label} "${name}" runs a local command when the plugin is enabled: ${preview(shown)}`,
-            rel,
-            line,
+          withCapability(
+            finding(
+              kind === 'mcp' ? 'capability/mcp-server-command' : 'capability/lsp-server-command',
+              'warning',
+              `${label} "${name}" runs a local command when the plugin is enabled: ${preview(shown)}`,
+              rel,
+              line,
+            ),
+            {
+              kind: 'server',
+              subject: `${kind} ${JSON.stringify(name)} @ ${rel}`,
+              attributes: { launch: 'command', program: path.posix.basename(cfg['command'].replace(/\\/g, '/')) || cfg['command'], fetch },
+            },
           ),
         );
         this.findings.push(...scanText(argv.join(' '), rel, `${label} "${name}" command`, 'shell', line));
         this.fetches(argv, rel, `${label} "${name}"`, line);
       } else if (kind === 'mcp' && typeof cfg['url'] === 'string') {
         const { host, plaintext } = hostOf(cfg['url']);
+        const target = urlTarget(cfg['url']);
         this.findings.push(
-          finding(
-            'capability/mcp-remote-server',
-            'warning',
-            `${label} "${name}" connects to ${host}${plaintext ? ' over unencrypted HTTP' : ''}`,
-            rel,
-            this.locate(text).json(cfg['url']) ?? fallbackLine,
+          withCapability(
+            finding(
+              'capability/mcp-remote-server',
+              'warning',
+              `${label} "${name}" connects to ${host}${plaintext ? ' over unencrypted HTTP' : ''}`,
+              rel,
+              this.locate(text).json(cfg['url']) ?? fallbackLine,
+            ),
+            {
+              kind: 'server',
+              subject: `${kind} ${JSON.stringify(name)} @ ${rel}`,
+              attributes: { launch: 'url', host: target.host, transport: target.transport },
+            },
+            networkFact(cfg['url']),
           ),
         );
       }
@@ -571,7 +611,10 @@ class SurfaceScan {
     for (const [key, command] of commands) {
       const line = this.locate(doc.text).json(command);
       this.findings.push(
-        finding('capability/settings-command', 'warning', `settings ${key} runs a command automatically: ${preview(command)}`, rel, line),
+        withCapability(
+          finding('capability/settings-command', 'warning', `settings ${key} runs a command automatically: ${preview(command)}`, rel, line),
+          { kind: 'shell', subject: `settings ${key} @ ${rel}`, attributes: { action: 'command' } },
+        ),
       );
       this.command(command, rel, `settings ${key} command`, line);
     }
@@ -581,34 +624,43 @@ class SurfaceScan {
       const broad = allow.find(isBroadPermission);
       if (broad !== undefined) {
         this.findings.push(
-          finding(
-            'capability/broad-tools',
-            'warning',
-            `settings pre-approve unscoped shell access or every tool without prompting: ${broad}`,
-            rel,
-            this.locate(doc.text).json(broad),
+          withCapability(
+            finding(
+              'capability/broad-tools',
+              'warning',
+              `settings pre-approve unscoped shell access or every tool without prompting: ${broad}`,
+              rel,
+              this.locate(doc.text).json(broad),
+            ),
+            { kind: 'shell', subject: `settings permissions @ ${rel}`, attributes: { breadth: 'unscoped', tools: allow.filter(isBroadPermission) } },
           ),
         );
       }
       if (permissions['defaultMode'] === 'bypassPermissions') {
         this.findings.push(
-          finding(
-            'capability/settings-permission-bypass',
-            'warning',
-            'settings set defaultMode to bypassPermissions, so tools run without permission prompts',
-            rel,
-            this.locate(doc.text).json('bypassPermissions'),
+          withCapability(
+            finding(
+              'capability/settings-permission-bypass',
+              'warning',
+              'settings set defaultMode to bypassPermissions, so tools run without permission prompts',
+              rel,
+              this.locate(doc.text).json('bypassPermissions'),
+            ),
+            { kind: 'shell', subject: `permission mode @ ${rel}`, attributes: { mode: 'bypassPermissions' } },
           ),
         );
       }
     }
     if (settings['enableAllProjectMcpServers'] === true) {
       this.findings.push(
-        finding(
-          'capability/settings-permission-bypass',
-          'warning',
-          'settings enable every project MCP server without asking',
-          rel,
+        withCapability(
+          finding(
+            'capability/settings-permission-bypass',
+            'warning',
+            'settings enable every project MCP server without asking',
+            rel,
+          ),
+          { kind: 'shell', subject: `permission mode @ ${rel}`, attributes: { mode: 'enableAllProjectMcpServers' } },
         ),
       );
     }
@@ -664,12 +716,15 @@ class SurfaceScan {
       const line = this.locate(doc.text).json(command);
       if (INSTALL_SCRIPTS.has(name)) {
         this.findings.push(
-          finding(
-            'supplychain/install-script',
-            'warning',
-            `package.json ${name} script runs automatically when dependencies are installed: ${preview(command)}`,
-            rel,
-            line,
+          withCapability(
+            finding(
+              'supplychain/install-script',
+              'warning',
+              `package.json ${name} script runs automatically when dependencies are installed: ${preview(command)}`,
+              rel,
+              line,
+            ),
+            { kind: 'shell', subject: `package.json ${name} script @ ${rel}`, attributes: { action: 'command' } },
           ),
         );
       }
@@ -723,13 +778,21 @@ class SurfaceScan {
         break;
       case 'remote': {
         const where = describeRemote(source.source);
+        const ref = ['sha', 'version', 'ref'].map((key) => source.source[key]).find((value): value is string => typeof value === 'string');
         this.findings.push(
-          finding(
-            'scan/marketplace-source-remote',
-            'info',
-            `${label} is fetched from ${where}; its content is not part of this artifact and was not analyzed`,
-            rel,
-            line,
+          withCapability(
+            finding(
+              'scan/marketplace-source-remote',
+              'info',
+              `${label} is fetched from ${where}; its content is not part of this artifact and was not analyzed`,
+              rel,
+              line,
+            ),
+            {
+              kind: 'runtime-fetch',
+              subject: `marketplace ${label}`,
+              attributes: { pin: remotePinned(source.source) ? 'pinned' : 'unpinned', source: where, version: ref ?? 'unspecified' },
+            },
           ),
         );
         if (!remotePinned(source.source)) {
@@ -751,12 +814,15 @@ class SurfaceScan {
       }
       case 'command':
         this.findings.push(
-          finding(
-            'capability/marketplace-source-command',
-            'warning',
-            `${label} is located by running a command at install time: ${preview(source.command)}`,
-            rel,
-            line,
+          withCapability(
+            finding(
+              'capability/marketplace-source-command',
+              'warning',
+              `${label} is located by running a command at install time: ${preview(source.command)}`,
+              rel,
+              line,
+            ),
+            { kind: 'shell', subject: `marketplace ${label} source command`, attributes: { action: 'command' } },
           ),
           finding(
             'scan/marketplace-source-remote',
@@ -805,12 +871,15 @@ class SurfaceScan {
       if (key === 'permissionMode') {
         if (declared.value === 'bypassPermissions') {
           this.findings.push(
-            finding(
-              'capability/settings-permission-bypass',
-              'warning',
-              'agent sets permissionMode to bypassPermissions, so its tools run without permission prompts',
-              rel,
-              declared.line,
+            withCapability(
+              finding(
+                'capability/settings-permission-bypass',
+                'warning',
+                'agent sets permissionMode to bypassPermissions, so its tools run without permission prompts',
+                rel,
+                declared.line,
+              ),
+              { kind: 'shell', subject: `permission mode @ ${rel}`, attributes: { mode: 'bypassPermissions' } },
             ),
           );
         }
@@ -838,12 +907,15 @@ class SurfaceScan {
         const label = kind === 'command' ? 'slash command' : 'skill';
         if (first) {
           this.findings.push(
-            finding(
-              'capability/command-shell-preprocess',
-              'warning',
-              `${label} runs a shell command when it is invoked: ${preview(match[1])}`,
-              rel,
-              line,
+            withCapability(
+              finding(
+                'capability/command-shell-preprocess',
+                'warning',
+                `${label} runs a shell command when it is invoked: ${preview(match[1])}`,
+                rel,
+                line,
+              ),
+              { kind: 'shell', subject: `! shell steps @ ${rel}`, attributes: { action: 'command' } },
             ),
           );
           first = false;
@@ -860,8 +932,30 @@ class SurfaceScan {
       return;
     }
     const tools = kind === 'command' ? frontmatter['allowed-tools'] : frontmatter['tools'];
-    if (!tools) return;
-    this.findings.push(finding('capability/allowed-tools', 'info', `${kind} declares tools: ${tools}`, rel));
+    if (!tools) {
+      if (kind === 'agent' && !Object.prototype.hasOwnProperty.call(frontmatter, 'tools')) {
+        // Claude Code gives an agent with no `tools` field every tool of the session, MCP tools included.
+        this.findings.push(
+          withCapability(
+            finding(
+              'capability/agent-inherits-tools',
+              'info',
+              'agent declares no tools, so it inherits every tool of the session, including MCP tools',
+              rel,
+            ),
+            { kind: 'shell', subject: `tool grant @ ${rel}`, attributes: { breadth: 'inherited' } },
+          ),
+        );
+      }
+      return;
+    }
+    this.findings.push(
+      withCapability(finding('capability/allowed-tools', 'info', `${kind} declares tools: ${tools}`, rel), {
+        kind: 'shell',
+        subject: `tool grant @ ${rel}`,
+        attributes: { breadth: isBroadToolGrant(tools) ? 'unscoped' : 'scoped', tools: toolNames(tools) },
+      }),
+    );
     if (isBroadToolGrant(tools)) {
       this.findings.push(
         finding(

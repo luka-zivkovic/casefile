@@ -4,6 +4,23 @@ All notable changes to Casefile are recorded here.
 
 ## Unreleased
 
+- Capability manifest and capability drift (ADR-0004, accepted 2026-12-06).
+  Every report has a `capabilities` list of what static analysis observed the
+  artifact can do: hooks (event, matcher breadth, action, host), MCP and LSP
+  servers, tool grants and permission modes, runtime fetches with their pin
+  state, hosts, secret reads, writes outside the artifact, persistence,
+  privilege escalation, other behavior signals, and content that was not
+  analyzed. Each entry points to the findings that support it; matches that
+  are only text add none. The manifest is part of report identity and of the
+  lock (`snapshot.capabilities`), in the v1 formats, so locks written by
+  earlier builds no longer validate. `casefile verify` adds `capabilities`
+  drift (added, removed, widened, changed, narrowed) to its text and JSON
+  output; exit codes do not change. The text report starts with a short
+  capability summary. One finding contributes at most 64 subjects, past
+  which its file is listed with reason `capability-limit`.
+- New `capability/agent-inherits-tools` (info): an agent with no `tools`
+  field gets every tool of the session, MCP tools included.
+
 - Launch baseline (ADR-0003): the report version restarts at 1 and the
   artifact content hash uses the `casefile-artifact-content/v1` basis, so
   every digest and lock changes. Locks from earlier builds report drift;

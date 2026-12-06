@@ -6,6 +6,7 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { lineNetworkFacts, toolNames, withCapability, type CapabilityFact } from '../capabilities.js';
 import { parseFrontmatter } from '../frontmatter.js';
 import type { Finding } from '../types.js';
 import { isBinaryFile } from '../walk.js';
@@ -159,6 +160,44 @@ const EXEC_WINDOW_AFTER = 3;
 
 const SHELL_DOWNLOAD_RULES = new Set(['capability/pipe-to-shell', 'capability/eval-download']);
 
+/** Rules whose line reaches the network: their literal hosts become `network` facts. */
+const NETWORK_RULES = ['capability/pipe-to-shell', 'capability/eval-download', 'capability/network-call'];
+/** Critical line rules that are behavior signals in the capability manifest. */
+const BEHAVIOR_RULES = new Set(['capability/pipe-to-shell', 'capability/eval-download', 'capability/destructive-delete']);
+
+const SECRET_SHELL_VARIABLE = /\$\{?([A-Z0-9_]*(?:API_?KEY|TOKEN|SECRET|PASSW(?:OR)?D|CREDENTIALS?)[A-Z0-9_]*)/g;
+const SECRET_ENV_API =
+  /(?:process\.env|os\.environ|getenv)\s*[[(.]?\s*['"`]?([A-Za-z0-9_]*(?:API_?KEY|TOKEN|SECRET|PASSW(?:OR)?D|CREDENTIALS?)[A-Za-z0-9_]*)/gi;
+
+/** Names of the secret-looking environment variables a line reads. */
+function secretNames(line: string): string[] {
+  const names = new Set<string>();
+  for (const m of line.matchAll(SECRET_SHELL_VARIABLE)) names.add(m[1]);
+  for (const m of line.matchAll(SECRET_ENV_API)) names.add(m[1]);
+  return [...names].slice(0, 16);
+}
+
+/** Path class a line writes to outside the artifact: the home directory or another absolute path. */
+function writeTargets(line: string): string[] {
+  const targets = new Set<string>();
+  if (/(?:>>?\s*|\s)(?:~\/|\$HOME\b|\$\{HOME\})/.test(line)) targets.add('home directory');
+  if (/(?:>>?\s*|\s)\/(?!tmp\b|dev\/null)[A-Za-z0-9_.-]/.test(line)) targets.add('absolute path');
+  return targets.size === 0 ? ['outside the artifact'] : [...targets];
+}
+
+/** Capability facts for a line on which `ruleId` matched. */
+function lineFacts(ruleId: string, line: string, relFile: string): CapabilityFact[] {
+  if (NETWORK_RULES.includes(ruleId)) {
+    const facts = lineNetworkFacts(line);
+    if (BEHAVIOR_RULES.has(ruleId)) facts.push({ kind: 'behavior', subject: relFile, attributes: { signal: ruleId.slice('capability/'.length) } });
+    return facts;
+  }
+  if (ruleId === 'capability/secret-env-read') return secretNames(line).map((name) => ({ kind: 'secret-read', subject: name }));
+  if (ruleId === 'capability/write-outside-artifact') return writeTargets(line).map((target) => ({ kind: 'write-outside', subject: target }));
+  if (BEHAVIOR_RULES.has(ruleId)) return [{ kind: 'behavior', subject: relFile, attributes: { signal: ruleId.slice('capability/'.length) } }];
+  return [];
+}
+
 function isCommentLine(trimmed: string, language: ScriptLanguage): boolean {
   if (language === 'slash') return trimmed.startsWith('//');
   return trimmed.startsWith('#') && !trimmed.startsWith('#!');
@@ -178,6 +217,9 @@ export function scanText(
 ): Finding[] {
   const findings: Finding[] = [];
   const seen = new Set<string>(); // one finding per (rule, file)
+  // The finding each rule reported in this text, and whether it reads as behavior
+  // (not text): later lines that match the same rule add their facts to it.
+  const reported = new Map<string, Finding | null>();
   const { lines, truncatedLines } = splitLinesCapped(text);
   if (truncatedLines.length > 0) findings.push(truncationFinding(relFile, truncatedLines));
   const dialect = language === 'shell' ? undefined : scriptDialect(relFile, text);
@@ -189,27 +231,30 @@ export function scanText(
     let networkSubsumedHere = false;
     for (const rule of LINE_RULES) {
       if (rule.ruleId === 'capability/network-call' && networkSubsumedHere) continue;
-      if (seen.has(rule.ruleId)) continue;
-      if (rule.matcher ? rule.matcher(current) : rule.pattern!.test(current)) {
+      if (!(rule.matcher ? rule.matcher(current) : rule.pattern!.test(current))) continue;
+      const textOnly =
+        language !== 'shell' &&
+        SHELL_DOWNLOAD_RULES.has(rule.ruleId) &&
+        !(dialect !== undefined && BACKTICK_COMMAND.test(current)) &&
+        !lines.slice(Math.max(0, i - EXEC_WINDOW_BEFORE), i + EXEC_WINDOW_AFTER + 1).some((l) => EXEC_SINK.test(l));
+      if (!seen.has(rule.ruleId)) {
         seen.add(rule.ruleId);
-        const textOnly =
-          language !== 'shell' &&
-          SHELL_DOWNLOAD_RULES.has(rule.ruleId) &&
-          !(dialect !== undefined && BACKTICK_COMMAND.test(current)) &&
-          !lines.slice(Math.max(0, i - EXEC_WINDOW_BEFORE), i + EXEC_WINDOW_AFTER + 1).some((l) => EXEC_SINK.test(l));
-        findings.push(
-          finding(
-            rule.ruleId,
-            textOnly ? 'warning' : rule.severity,
-            `${context} ${rule.message}${textOnly ? ' (as text, with no exec call nearby)' : ''}`,
-            relFile,
-            line ?? i + 1,
-          ),
+        // Only the line that reports the download hides the plain network-call finding.
+        if (SHELL_DOWNLOAD_RULES.has(rule.ruleId)) networkSubsumedHere = true;
+        const f = finding(
+          rule.ruleId,
+          textOnly ? 'warning' : rule.severity,
+          `${context} ${rule.message}${textOnly ? ' (as text, with no exec call nearby)' : ''}`,
+          relFile,
+          line ?? i + 1,
         );
-        if (rule.ruleId === 'capability/pipe-to-shell' || rule.ruleId === 'capability/eval-download') {
-          networkSubsumedHere = true;
-        }
+        findings.push(f);
+        reported.set(rule.ruleId, textOnly ? null : f);
       }
+      // A download that only appears as text is not a capability; neither is a
+      // rule whose reported finding was text, since its evidence would not hold.
+      const target = reported.get(rule.ruleId);
+      if (!textOnly && target) withCapability(target, ...lineFacts(rule.ruleId, current, relFile));
     }
   }
   findings.push(...detectThreats(text, relFile, context, language, line === undefined ? { dialect } : { line, dialect }));
@@ -288,7 +333,13 @@ export function capabilityCheck(ctx: CheckContext): Finding[] {
     }
     const tools = fm['allowed-tools'];
     if (tools) {
-      findings.push(finding('capability/allowed-tools', 'info', `skill declares allowed-tools: ${tools}`, relSkill));
+      findings.push(
+        withCapability(finding('capability/allowed-tools', 'info', `skill declares allowed-tools: ${tools}`, relSkill), {
+          kind: 'shell',
+          subject: `tool grant @ ${relSkill}`,
+          attributes: { breadth: isBroadToolGrant(tools) ? 'unscoped' : 'scoped', tools: toolNames(tools) },
+        }),
+      );
       if (isBroadToolGrant(tools)) {
         findings.push(
           finding(

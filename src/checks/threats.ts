@@ -18,6 +18,7 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { literalUrls, networkFact, withCapability, type CapabilityFact } from '../capabilities.js';
 import type { Finding, Severity } from '../types.js';
 import { isBinaryFile } from '../walk.js';
 import type { ScriptLanguage } from './capability.js';
@@ -2460,21 +2461,29 @@ export function detectThreats(text: string, relFile: string, context: string, la
           ? ' (in a code block presented as an example to avoid)'
           : '';
     const severity: Severity = downgraded ? 'warning' : 'critical';
-    findings.push(finding(hit.ruleId, severity, `${context} ${hit.message}${where}`, relFile, options.line ?? hit.line.n));
+    const f = finding(hit.ruleId, severity, `${context} ${hit.message}${where}`, relFile, options.line ?? hit.line.n);
+    // Downgraded hits are text (a detection pattern, documentation, an example), not a capability.
+    findings.push(downgraded ? f : withCapability(f, signalFact(hit.ruleId, relFile)));
   }
   const tunnel = tunnelEndpoint(behavior);
   if (tunnel) {
-    findings.push(
-      finding(
-        'capability/tunnel-endpoint',
-        'warning',
-        `${context} contacts a public HTTP tunnel: ${tunnel.detail}`,
-        relFile,
-        options.line ?? tunnel.line.n,
-      ),
+    const f = finding(
+      'capability/tunnel-endpoint',
+      'warning',
+      `${context} contacts a public HTTP tunnel: ${tunnel.detail}`,
+      relFile,
+      options.line ?? tunnel.line.n,
     );
+    findings.push(options.mention || options.example ? f : withCapability(f, signalFact('capability/tunnel-endpoint', relFile)));
   }
   return findings;
+}
+
+/** The manifest fact for a threat signal observed as behavior in `relFile`. */
+function signalFact(ruleId: string, relFile: string): CapabilityFact {
+  if (ruleId === 'capability/persistence') return { kind: 'persistence', subject: relFile };
+  if (ruleId === 'capability/privilege-escalation') return { kind: 'privilege', subject: relFile };
+  return { kind: 'behavior', subject: relFile, attributes: { signal: ruleId.slice(ruleId.indexOf('/') + 1) } };
 }
 
 // ------------------------------------------------------ markdown code blocks
@@ -2715,7 +2724,7 @@ function proseEndpoints(lines: string[], inCode: boolean[], rel: string, mention
       rel,
       i + 1,
     );
-    if (!downgraded) return [f];
+    if (!downgraded) return [withCapability(f, signalFact('capability/raw-ip-endpoint', rel), ...literalUrls(url).map(networkFact))];
     weak ??= f;
   }
   return weak === undefined ? [] : [weak];

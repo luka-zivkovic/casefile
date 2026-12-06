@@ -340,6 +340,14 @@ describe('casefile CLI', () => {
     const drift = run(['verify', dir, '--lock', lockFile, '--json']);
     expect(drift.status).toBe(1);
     expect(JSON.parse(drift.stdout).drift.findings.added.length).toBeGreaterThan(0);
+    expect(JSON.parse(drift.stdout).drift.capabilities.added).toEqual([
+      expect.objectContaining({ kind: 'network', subject: 'example.com', attributes: { address: ['name'], transport: ['encrypted'] } }),
+    ]);
+    const text = run(['verify', dir, '--lock', lockFile]);
+    expect(text.status).toBe(1);
+    expect(text.stdout).toContain('- capabilities: 1 added, 0 removed, 0 widened, 0 changed, 0 narrowed');
+    expect(text.stdout).toContain('  added: network example.com (address: name; transport: encrypted)');
+    expect(text.stdout).toContain('an unchanged list does not prove the update is safe');
 
     const tampered = JSON.parse(fs.readFileSync(lockFile, 'utf-8'));
     tampered.reportIdentity.digest = '0'.repeat(64);

@@ -1,15 +1,15 @@
 # ADR-0004: Capability manifest and capability-diff verification
 
-Status: **Proposed**
+Status: **Accepted**
 
-Date: 2026-12-05
+Date: proposed 2026-12-05, accepted 2026-12-06
 
 Decision owner: Luka Živković (founder)
 
-This ADR proposes a direction. It is not binding until it is accepted. Do not
-build runtime behavior that depends on it before then. Each claim below is
+The founder accepted this ADR on 2026-12-06 and chose to ship the manifest
+in the v1 formats. The open questions are resolved below. Each claim below is
 labeled **CURRENT** (true of the code or of an external source as observed on
-the date above), **TARGET** (what this ADR proposes), or **ASSUMPTION** (not
+2026-12-05, when the ADR was drafted), **TARGET** (what this ADR proposes), or **ASSUMPTION** (not
 yet verified).
 
 ## Context
@@ -99,7 +99,7 @@ output that Casefile owns, and "whether current bytes, policy, findings, and
 report identity match a trusted lock" as a decision Casefile makes. Classifying
 drift by capability refines an existing output; it adds no new decision.
 
-## Decision (proposed)
+## Decision
 
 ### 1. Derive a capability manifest from static evidence (TARGET)
 
@@ -194,7 +194,7 @@ retrievable.
   Static analysis has false negatives, so "no capability change" is not proof
   that nothing changed.
 
-## Open questions for the decision owner
+## Open questions and their resolution
 
 1. **Remote marketplace sources.** CURRENT: remote, command, and unrecognized
    marketplace sources are `scan/marketplace-source-*` coverage gaps that fail
@@ -219,7 +219,20 @@ retrievable.
    `--strict`, no new incomplete-analysis findings, an unchanged finding set,
    and an unchanged manifest. This ADR does not propose it.
 
-## Implementation (only after acceptance)
+**Resolution on acceptance (2026-12-06).** The founder accepted the ADR with
+its recommendations and chose v1 for question 2:
+
+1. Option (a). Casefile does not fetch marketplace sources. Remote sources
+   stay coverage gaps, and the manifest lists each one as a `runtime-fetch`
+   entry with its pin state.
+2. The manifest ships in report v1 and lock v1. ADR-0003's pre-launch reset
+   is still in force, so the first launch-baseline release carries the
+   manifest in its v1 formats. Locks written before this change stop
+   validating, which ADR-0003 accepts before launch.
+3. Not built.
+4. Not built. `verify` still fails on any byte change.
+
+## Implementation
 
 1. A capability module that builds the manifest from the findings and the
    surfaces model. It adds no new detection rules.
@@ -233,6 +246,27 @@ retrievable.
    - opaque content always appears in the manifest.
 5. The development replay harness under `scripts/` or `benchmarks/`, outside
    the published package.
+
+**CURRENT — implementation record (2026-12-06).**
+
+- Checks attach structured facts to the findings they already emit
+  (`src/capabilities.ts`); no detection rule changed, and the findings of
+  every artifact in the development corpus and the three Anthropic
+  repositories are identical to the previous build apart from the new
+  `capability/agent-inherits-tools` info finding.
+- Kinds follow the table above, plus `behavior` for the remaining threat
+  signals (reverse shell, download-and-execute, and the like), so a new
+  critical signal also shows as a capability. `persistence`, `privilege`, and
+  `behavior` use the file as subject, since the signals do not yet name a
+  mechanism.
+- `verify` reports five lists: the three above, plus `changed` (a version,
+  program, or source changed and nothing widened) and `narrowed`.
+- Evidence may point to a suppressed finding: operator suppression hides a
+  finding from the gate, not a capability from the inventory.
+- Bounds: one finding contributes at most 64 subjects (the file then appears
+  as `opaque-content` with reason `capability-limit`); an attribute keeps 64
+  values plus a `…more` marker.
+- The replay harness of section 4 is `scripts/capability-replay.mjs`.
 
 ## Consequences
 

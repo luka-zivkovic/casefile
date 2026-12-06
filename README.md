@@ -35,7 +35,8 @@ Casefile reads the bytes of an agent capability and **never runs them**. From th
 |---|---|
 | **Executes scanned code** | **Never.** Hooks, scripts, imports, installers, and commands in the artifact are read, not run |
 | **Reproducible** | Same readable bytes, policy, and coverage evidence produce the same content hash, findings, and report identity regardless of path or time |
-| **Lock and verify** | `lock` records the approved state; `verify` classifies later drift in artifact bytes, policy, individual findings, report identity, and tool/report version |
+| **Capability manifest** | Every report lists what static analysis observed the artifact can do (hooks, servers, tool grants, runtime fetches, hosts, secret reads, writes outside the artifact, behavior signals) and the content it could not analyze, each entry backed by findings |
+| **Lock and verify** | `lock` records the approved state; `verify` classifies later drift in artifact bytes, policy, individual findings, report identity, tool/report version, and capabilities (added, widened, changed, removed, narrowed) |
 | **Explicit gaps** | Unreadable, invalid UTF-8, oversized, or skipped files, unparseable configuration, and marketplace sources that were not analyzed are reported as findings; `--strict` fails closed |
 | **Operator-owned policy** | Suppressions come from a policy you pass with `--config`, never from the artifact by default; the artifact cannot weaken its own scan |
 | **Produces** | Human-readable reports, deterministic JSON, SARIF 2.1.0, and a composite GitHub Action |
@@ -156,6 +157,38 @@ casefile verify ./plugin \
 
 Verification distinguishes changes to artifact bytes, policy, tool/report versions, report identity, and individual findings. Locks are path-independent, so the same reviewed bytes produce the same evidence at another location.
 
+It also compares the capability manifest recorded in the lock with the current one, so a reviewer can see what an update can do now that it could not before:
+
+```text
+casefile verify: drift detected
+...
+- capabilities: 1 added, 0 removed, 2 widened, 0 changed, 0 narrowed
+  added: server mcp "extra" @ .mcp.json (host: 198.51.100.7; launch: url; transport: plaintext)
+  widened: hook PreToolUse @ hooks/hooks.json: matcher specific → all
+  widened: runtime-fetch npx some-mcp: pin pinned → unpinned; version @1.2.3 → @latest
+```
+
+Any byte change still fails `verify` with exit code 1; the capability classes are evidence attached to that failure (`drift.capabilities` in `--json`), so CI can route a content-only update to a quick re-lock and a widened one to a security owner. An unchanged manifest does not prove an update is safe: the manifest only holds what static analysis observed.
+
+### The capability manifest
+
+`report.capabilities` (and the lock's `snapshot.capabilities`) lists entries of these kinds, each with a subject, compared attributes, and `evidence` pointers (`ruleId`, `file`, `line`) to the active or suppressed findings that support it:
+
+| Kind | Subject | Attributes |
+|---|---|---|
+| `hook` | event and declaring file | `matcher` (`specific` < `all`), `action` (`command`, `url`), `host` |
+| `server` | MCP or LSP server name and declaring file | `launch`, `program`, `fetch` (`none` < `pinned` < `unpinned`), `host`, `transport` |
+| `shell` | tool grant, `!` steps, settings command, install script, permission mode | `breadth` (`scoped` < `unscoped` < `inherited`), `tools`, `mode`, `action` |
+| `runtime-fetch` | launcher and package, image, or marketplace plugin | `pin` (`pinned` < `unpinned`), `version`, `source` |
+| `network` | literal host, or `unknown` when the host is not written literally | `transport` (`local` < `encrypted` < `unknown` < `plaintext`), `address` |
+| `secret-read` | variable name | |
+| `write-outside` | `home directory` or `absolute path` | |
+| `persistence`, `privilege` | file | |
+| `behavior` | file | `signal` (reverse shell, download-and-execute, and the other behavior rules) |
+| `opaque-content` | file | `reason` (binary, bytecode, encrypted archive, encoded blob, each incomplete-analysis rule, `capability-limit`) |
+
+An attribute with an order widens when its widest value moves up the order; `version`, `program`, and `source` are reported as changed; any other attribute widens when it gains a value and narrows when it loses one. Matches that are only text (a detection pattern, documentation, an example to avoid, a download string with no exec call nearby) add no entry. One finding contributes at most 64 subjects; past that its file is listed as `opaque-content` with reason `capability-limit`, and an attribute keeps at most 64 values plus a `…more` marker.
+
 ## Supported artifacts
 
 Pass a directory to `casefile scan <path>`. Casefile determines its type from the files it contains:
@@ -179,7 +212,7 @@ Every finding contains a rule ID, severity, message, relative file, and optional
 | `structural/*` | Invalid frontmatter, manifests, versions, names, or routing metadata |
 | `resources/*` | Missing references, path traversal, escaping symlinks, oversized skill bodies |
 | `quality/*` | Missing guardrails, unused bundled resources, weak routing descriptions |
-| `capability/*` | Hooks declared in any location, MCP and LSP servers, settings commands and permission bypasses, `!` shell steps, tool grants, network calls, secret reads, out-of-tree writes, destructive commands, and behavior in code that runs (reverse shells, download-and-execute, execution of fetched or decoded code, credential exfiltration, host beacons, miners, persistence, privilege escalation, ransomware patterns, capture and paste endpoints, raw-IP URLs) |
+| `capability/*` | Hooks declared in any location, MCP and LSP servers, settings commands and permission bypasses, `!` shell steps, tool grants and agents that inherit every tool, network calls, secret reads, out-of-tree writes, destructive commands, and behavior in code that runs (reverse shells, download-and-execute, execution of fetched or decoded code, credential exfiltration, host beacons, miners, persistence, privilege escalation, ransomware patterns, capture and paste endpoints, raw-IP URLs) |
 | `supplychain/*` | Escaping symlinks, encoded payloads, unauditable binary files, password-protected archives, Python bytecode without source, nested git metadata, install scripts, and runtime fetches or marketplace sources without an exact version, commit, or digest |
 | `injection/*` | Prompt-injection phrases, hidden imperatives, zero-width characters, bidi controls, Unicode tag characters, whitespace padding |
 | `scan/*` | Incomplete hashing or analysis, invalid policy, a policy read from inside the artifact, unparseable configuration, marketplace sources not analyzed, unreadable input, truncated lines |
@@ -426,6 +459,7 @@ Casefile reports use a deterministic identity derived from:
 - tool and report versions;
 - artifact type and full content hash;
 - strict mode and exact operator-policy bytes;
+- the capability manifest;
 - active and suppressed findings;
 - summary counts.
 

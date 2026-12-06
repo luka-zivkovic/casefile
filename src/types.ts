@@ -1,3 +1,5 @@
+import type { CapabilityEntry } from './capabilities.js';
+
 export type Severity = 'critical' | 'warning' | 'info';
 
 export interface Finding {
@@ -50,6 +52,10 @@ export interface Report {
   scannedAt: string;
   artifact: Artifact;
   policy: ReportPolicy;
+  /** What static analysis observed the artifact can do (ADR-0004), each entry
+   * backed by findings in `findings` or `suppressed`. Not a complete
+   * permission list; content that was not analyzed appears as `opaque-content`. */
+  capabilities: CapabilityEntry[];
   findings: Finding[];
   /** Findings matched by a trusted suppression-policy rule: still listed,
    * but excluded from the summary counts and exit-code evaluation. */

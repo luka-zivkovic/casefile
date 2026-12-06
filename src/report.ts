@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { buildManifest, canonicalManifest, renderCapabilitySummary } from './capabilities.js';
 import type { Artifact, Finding, Report, ReportPolicy, Severity } from './types.js';
 
 export const TOOL_NAME = 'casefile';
@@ -87,6 +88,7 @@ export function canonicalReportContent(report: Omit<Report, 'identity'> | Report
       report.policy.contentHash === undefined
         ? { source: report.policy.source, strict: report.policy.strict }
         : { source: report.policy.source, strict: report.policy.strict, contentHash: report.policy.contentHash },
+    capabilities: canonicalManifest(report.capabilities),
     findings: report.findings.map((f) => canonicalizeFinding(f, report.artifact.path)),
     suppressed: report.suppressed.map((f) => canonicalizeFinding(f, report.artifact.path)),
     summary: {
@@ -108,6 +110,8 @@ export function buildReport(
   suppressed: Finding[] = [],
   policy: ReportPolicy = { source: 'none', strict: false },
 ): Report {
+  // Built from the findings as the checks emitted them: their capability facts are attached to those objects.
+  const capabilities = buildManifest([...findings, ...suppressed], (text) => sanitizeText(withoutAbsoluteRoot(text, artifact.path)));
   const sorted = sortFindings(dedupe(findings.map(sanitizeFinding)));
   const sortedSuppressed = sortFindings(dedupe(suppressed.map(sanitizeFinding)));
   const count = (s: Severity) => sorted.filter((f) => f.severity === s).length;
@@ -117,6 +121,7 @@ export function buildReport(
     scannedAt: new Date().toISOString(),
     artifact,
     policy,
+    capabilities,
     findings: sorted,
     suppressed: sortedSuppressed,
     summary: {
@@ -159,6 +164,8 @@ export function renderMarkdown(report: Report): string {
   );
   lines.push(`- Scanned at: ${report.scannedAt} (casefile v${report.tool.version}, report v${report.reportVersion})`);
   lines.push(`- Files scanned: ${summary.filesScanned}`);
+  lines.push('');
+  lines.push(...renderCapabilitySummary(report.capabilities));
   lines.push('');
   lines.push(
     `**${summary.total} finding(s): ${summary.critical} critical, ${summary.warning} warning, ${summary.info} info**`,

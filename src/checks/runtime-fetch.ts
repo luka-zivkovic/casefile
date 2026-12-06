@@ -16,6 +16,33 @@ export interface RuntimeFetch {
   pinned: boolean;
 }
 
+const PY_SPEC_END = new Set(['=', '<', '>', '!', '~', ';', '[', ' ', '@']);
+
+/**
+ * The package, repository, or image a spec names, without its version, tag,
+ * ref, or digest, so a version bump keeps the same identity.
+ */
+export function fetchName(tool: string, spec: string): string {
+  if (spec.includes('://') || /^(?:git\+|git:|github:|gitlab:|bitbucket:)/.test(spec)) {
+    const hash = spec.lastIndexOf('#');
+    if (hash > 0) return spec.slice(0, hash);
+    const at = spec.lastIndexOf('@');
+    return at > spec.lastIndexOf('/') ? spec.slice(0, at) : spec;
+  }
+  if (tool.endsWith(' run') && (tool.startsWith('docker') || tool.startsWith('podman'))) {
+    const at = spec.indexOf('@');
+    const image = at >= 0 ? spec.slice(0, at) : spec;
+    const colon = image.lastIndexOf(':');
+    return colon > image.lastIndexOf('/') ? image.slice(0, colon) : image;
+  }
+  if (tool === 'uvx' || tool === 'uv tool run' || tool === 'pipx run') {
+    for (let i = 1; i < spec.length; i++) if (PY_SPEC_END.has(spec[i])) return spec.slice(0, i);
+    return spec;
+  }
+  const at = spec.lastIndexOf('@');
+  return at > 0 ? spec.slice(0, at) : spec;
+}
+
 const EXACT_SEMVER = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const COMMIT = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 

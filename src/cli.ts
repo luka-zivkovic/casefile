@@ -12,6 +12,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { CONFIG_FILENAME, renderStarterConfig } from './config.js';
 import { DiscoveryError } from './discover.js';
+import { describeChange, describeEntry } from './capabilities.js';
 import { createLock, LockValidationError, parseLock, verifyArtifact } from './lock.js';
 import { atomicWriteText, validateExternalDestination, type SafeDestination } from './output.js';
 import { renderMarkdown, TOOL_VERSION } from './report.js';
@@ -21,6 +22,9 @@ import { defaultDbPath, ReportStore } from './store.js';
 import type { Report } from './types.js';
 
 type FailOn = 'critical' | 'warning' | 'none';
+
+/** Capability changes listed per class in text output; --json has all of them. */
+const CAPABILITY_LINES = 25;
 
 function shouldFail(report: Report, failOn: FailOn): boolean {
   if (failOn === 'none') return false;
@@ -201,6 +205,25 @@ program
         console.log(`- report identity: ${verification.drift.reportIdentity.changed ? 'changed' : 'unchanged'}`);
         console.log(
           `- findings: ${findings.added.length} added, ${findings.removed.length} removed, ${findings.changed.length} changed`,
+        );
+        const caps = verification.drift.capabilities;
+        console.log(
+          `- capabilities: ${caps.added.length} added, ${caps.removed.length} removed, ${caps.widened.length} widened, ` +
+            `${caps.changed.length} changed, ${caps.narrowed.length} narrowed`,
+        );
+        const listed: Array<[string, string[]]> = [
+          ['added', caps.added.map(describeEntry)],
+          ['widened', caps.widened.map(describeChange)],
+          ['changed', caps.changed.map(describeChange)],
+          ['removed', caps.removed.map(describeEntry)],
+          ['narrowed', caps.narrowed.map(describeChange)],
+        ];
+        for (const [label, lines] of listed) {
+          for (const line of lines.slice(0, CAPABILITY_LINES)) console.log(`  ${label}: ${line}`);
+          if (lines.length > CAPABILITY_LINES) console.log(`  ${label}: … ${lines.length - CAPABILITY_LINES} more (see --json)`);
+        }
+        console.log(
+          '  (capabilities observed by static analysis; an unchanged list does not prove the update is safe)',
         );
       }
       process.exitCode = verification.exact ? 0 : 1;
