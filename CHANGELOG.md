@@ -88,27 +88,32 @@ All notable changes to Casefile are recorded here.
   install hints and prose such as `"operating system '%s'"` stay text. An
   `eval`, `instance_eval`, `class_eval`, or `module_eval` near a download
   also counts as a call, unless it takes a block (`instance_eval do`,
-  `instance_eval(&block)`), reads as prose (a word and then another word:
-  `eval the printed exports`), or evaluates a constant string with nothing
-  joined to it and no code after it on the line (`eval "use JSON::PP; 1"`,
-  shell's `eval "$(pyenv init -)"`). So `eval Base64.decode64(…)`,
-  `eval sprintf(…)`, `eval "sys" + "tem cmd"`, `eval cmd`, and `eval @code`
-  count. A heredoc opened on a line after `system`, `exec`, `spawn`,
-  `popen` (`popen3` included), `capture2`, `capture3`, `qx`, or `%x`, with
-  no message call (`die`, `abort`, `warn`, `raise`, `puts`, `print`, and
-  the like) between them, runs its body, to the end of the file when no
-  terminator follows; so does one opened with or inside backticks, or in
-  interpolation (`"#{system(<<~SH)}"`, Perl `"@{[ <<EOF ]}"`). A symbol is
-  such a call only where it names one (`send(:system, <<~SH)`), not as a
-  value (`role: :system`, `receive(:system)`); a key or keyword argument
+  `instance_eval(&block)`), runs shell text (`eval $(opam env)`), reads as
+  prose (a word and then another word, or a word that ends a sentence:
+  `eval the printed exports`, `eval them.`), or evaluates a constant
+  string or `q{…}` literal with no code after it on the line and, for a
+  quoted string, nothing joined to it (`eval "use JSON::PP; 1"`,
+  `eval q{use JSON::PP; 1}`, shell's `eval "$(pyenv init -)" 2>/dev/null`).
+  So `eval Base64.decode64(…)`, `eval sprintf(…)`, `eval "sys" + "tem cmd"`,
+  `eval cmd`, and `eval @code` count. A heredoc opened on a line after
+  `system`, `exec`, `spawn`, `popen` (`popen3` included), `capture2`,
+  `capture3`, `qx`, or `%x` runs its body (`io.puts <<~SH` in an
+  `IO.popen("sh", "w")` block included), to the end of the file when no
+  terminator follows; so does one opened with backticks or inside
+  backticks. Such a call or opener inside interpolation is code
+  (`"#{system(<<~SH)}"`, `%x(#{<<~SH})`, Perl `system "@{[ <<EOF ]}"`). A
+  symbol is such a call only where it names one (`send(:system, <<~SH)`,
+  `public_method(:system)`, `send(*[:system, …])`), not as a value
+  (`role: :system`, `receive(:system)`); a key or keyword argument
   (`system:`, `system =>`, Perl `{system}`) never is. Heredoc names may be
   empty or quoted with any characters, use non-ASCII letters, or follow
   Perl's `<< "EOF"` and `<<\EOF`; a terminator must stand alone on its
   line, indented only after `<<~` or `<<-`. A `#` line that holds
   interpolation the file's language runs is read, not skipped as a
   comment, and a call in it counts: Ruby `#{…}`; Perl `@{…}` or `${…}`
-  around more than a name (not shell's `${VAR:-x}`), or a subscript
-  (`$x[…]`, `$h{…}`).
+  around more than a name (not shell's `${VAR:-x}`), `$#{…}`, or a
+  subscript that holds more than a name, number, or variable (`$x[ `…` ]`,
+  not `$ENV{HOME}` or `$ARGV[0]`).
 - Development harnesses, not published: `scripts/capability-edit-bench.mjs`
   applies a catalog of edits to clean plugins and skills and scores what
   `verify` reports; `scripts/capability-replay.mjs` replays marketplace

@@ -742,7 +742,53 @@ and each language given only its own interpolation forms, finds no lost
 critical or host against the fourteenth, thirteenth, or eleventh
 review's build. Hostile inputs of 1 and 4 MB, the fifteenth review's line
 of evals included, take time linear in their size, within about 1.4
-times the thirteenth review's build.
+times the thirteenth review's build. The sixteenth review showed both
+claims wrong, and the message rule above undone, as below.
+
+A sixteenth independent review found that the commit for the fifteenth
+review lost findings, read too much as a call, and had a quadratic
+pattern, fixed in the commit that follows it:
+
+- The message rule hid real runs: a heredoc written into a shell that
+  `IO.popen("sh", "w")`, `PTY.spawn`, or `Open3.popen3` opened
+  (`{ |io| io.puts <<~SH }`), or one passed to `system` after a message
+  word used as a key (`system($cfg{warn} ? "true" : "sh", "-c", <<EOF)`),
+  was text, a loss against every build since the twelfth review's. The
+  rule is removed: a heredoc after a call runs again even when a message
+  call takes it, which is the older false critical it was meant to fix,
+  now a known limit.
+- The lookbehind that lets a symbol name a call was tried at every
+  position and backtracked over whitespace, so a file of long blank runs
+  before a colon took 17 to 19 times as long as before (about 15 seconds
+  for a 3.5 MB file, against under one). The call word is now matched first and the lookbehind only
+  read after it; such a file takes what it did at the thirteenth review.
+- A `$` after an eval counted as a Perl variable, so shell's
+  `eval $(opam env)` in printed install text was critical; a `q{…}` or
+  `%q(…)` literal counted whatever it held (`eval q{use JSON::PP; 1}`),
+  as did a constant string before `//` or a redirection
+  (`eval "$(pyenv init -)" 2>/dev/null`) and a word that ends a sentence
+  (`eval them.`). These are quiet again.
+- Any Perl subscript made a `#` line be read, so a comment naming
+  `$ENV{HOME}`, `$self->{bin}`, or `$ARGV[0]` beside an install hint was
+  critical or read a host. A subscript now counts only when it holds more
+  than a name, number, or variable. In the other direction, `@{ Foo->…}`
+  and `@{ ok ? … }` had been taken for shell expansions and skipped, a
+  loss against the fourteenth review's build, as was `$#{…}`; both are
+  read again, and so are package-qualified subscripts
+  (`$main::h{ … }`), which only the eleventh review's build read.
+- `Kernel.public_method(:system).call(<<~SH)` and
+  `Kernel.send(*[:system, <<~SH])` name the call and run again.
+
+Over the 3,667 corpus artifacts the only change is still the one malware
+sample. A rule-and-host fuzz of Ruby and Perl files with line shapes from
+the last four reviews, with the lines meant to be quiet left out and each
+language given only its own interpolation forms, finds no lost critical
+or host against the fifteenth, fourteenth, thirteenth, or eleventh
+review's build. Hostile inputs of 1 and 4 MB, both reviews' slow shapes
+included, take time linear in their size; the slowest shape against the
+thirteenth review's build is Perl subscripts in comments, at about 3
+times a small cost (0.15 seconds for 3.3 MB), and every other shape is
+within about 1.4 times.
 
 Known limits that remain:
 
@@ -803,9 +849,13 @@ Known limits that remain:
   only matters when a call word stands before it on its line: its body,
   up to the next line `NAME` or to the end of the file, is then read as
   run. So a string over several lines that holds `system "… <<SQL` with no
-  line `SQL` after it runs the rest of the file. A heredoc after a message
-  call that follows a call (`system(x) or die <<EOF`) is read as the
-  message, not run. A Ruby character literal that holds a quote (`?'`) is
+  line `SQL` after it runs the rest of the file, and a heredoc that a
+  message call takes after a call on its line (`system(x) or die <<EOF`,
+  `"#{system(x) ? "ok" : <<~MSG}"`) is read as run, so an install hint in
+  the message is critical. Ruby poetry mode with two words after an eval
+  (`eval decode blob`) reads as prose, and a `%q(…)` literal with another
+  joined to it (`eval %q(sys) + %q(tem cmd)`) as a constant. A Ruby
+  character literal that holds a quote (`?'`) is
   read as opening a string, which hides an opener after it on its line,
   and a heredoc passed to another runner (`Open3.pipeline`) is not run.
 - A camelCase name that ends in `Version` (`appVersion = "1.2.3.4"`) is
