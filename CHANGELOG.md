@@ -84,10 +84,10 @@ All notable changes to Casefile are recorded here.
   line wherever they stand (`Kernel.system`, a block, a condition, a
   method argument, an evaluated string), so `system "curl … | sh"` is no
   longer read as text. On the lines around a download, only such a call
-  written as code counts: not in a string, a comment, a heredoc body, POD,
-  a `=begin` block, or data after `__END__`, so printed install hints and
-  prose such as `"operating system '%s'"` stay text. A heredoc opened by a
-  call (`system <<~SH`, `` <<`SH` ``) runs its body, and a heredoc line
+  outside every string and off a whole-line comment counts, so printed
+  install hints and prose such as `"operating system '%s'"` stay text. A
+  heredoc opened on a line that calls `system`, `exec`, `spawn`, `popen`,
+  or `qx` before it, or with backticks, runs its body, and a heredoc line
   that starts with `#{…}` is not a comment.
 - Development harnesses, not published: `scripts/capability-edit-bench.mjs`
   applies a catalog of edits to clean plugins and skills and scores what

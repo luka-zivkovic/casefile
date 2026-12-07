@@ -322,7 +322,30 @@ export interface UrlTarget {
 }
 
 /** Host and transport of a literal URL. A URL that does not parse has host `unknown`. */
+const TARGETS = new Map<string, UrlTarget>();
+const MAX_CACHED_TARGETS = 4096;
+/**
+ * Where a URL goes. Only its scheme and authority decide that, so the result
+ * is kept per scheme and authority: a line of many URLs to one place, or of
+ * many that cannot be parsed, is parsed once.
+ */
 export function urlTarget(url: string): UrlTarget {
+  const slashes = url.indexOf('://');
+  if (slashes === -1) return parseUrlTarget(url);
+  // A special scheme skips extra slashes (`http:///host/` goes to `host`), so the authority starts after them.
+  const special = /^(?:https?|wss?|ftp|file)$/i.test(url.slice(0, slashes));
+  const rest = special ? url.slice(slashes + 3).replace(/^[/\\]+/, '') : url.slice(slashes + 3);
+  const cut = rest.search(/[/?#\\]/);
+  const key = url.slice(0, slashes + 3) + (cut === -1 ? rest : rest.slice(0, cut));
+  let target = TARGETS.get(key);
+  if (target === undefined) {
+    if (TARGETS.size >= MAX_CACHED_TARGETS) TARGETS.clear();
+    TARGETS.set(key, (target = parseUrlTarget(key)));
+  }
+  return target;
+}
+
+function parseUrlTarget(url: string): UrlTarget {
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -351,22 +374,30 @@ export const UNKNOWN_NETWORK: CapabilityFact = { kind: 'network', subject: 'unkn
 
 const URL_SCHEME = /\b(?:https?|wss?|ftps?):\/\//gi;
 /**
- * What follows a scheme. `$` ends a URL too: in shell and templates it starts
- * a variable, so the rest is not literal. An IPv6 host is written in brackets
- * (`http://[::ffff:203.0.113.9]/`).
+ * What ends a URL. `$` ends it too: in shell and templates it starts a
+ * variable, so the rest is not literal. An IPv6 host is written in brackets
+ * (`http://[::ffff:203.0.113.9]/`), the only place a bracket may stand.
  */
-const URL_BODY = /\[[0-9A-Fa-f:.]{2,45}\][^\s"'`<>()[\]{}\\|$]{0,300}|[^\s"'`<>()[\]{}\\|$]{1,300}/y;
+const URL_STOP = /[\s"'`<>()[\]{}\\|$]/;
+const URL_IPV6_HOST = /\[[0-9A-Fa-f:.]{2,45}\]/y;
+const MAX_URL_BODY = 300;
 /** Literal URLs on a line, bounded so a long line stays linear. */
 export function literalUrls(line: string): string[] {
   const out: string[] = [];
   // The limit counts hosts, not URLs, so one host written many times cannot push another out.
   const hosts = new Set<string>();
-  // Every scheme starts a URL, also one inside another URL's query (`…/fetch?u=https://…`).
-  for (const start of line.matchAll(URL_SCHEME)) {
-    URL_BODY.lastIndex = start.index + start[0].length;
-    const body = URL_BODY.exec(line);
-    if (body === null) continue;
-    const url = (start[0] + body[0]).replace(/[.,;:!?]+$/, '');
+  // Every scheme starts a URL, also one inside another URL's query (`…/fetch?u=https://…`). Only a
+  // URL's host matters here, so it ends where the next scheme starts: each character is read once.
+  const starts = [...line.matchAll(URL_SCHEME)];
+  for (let u = 0; u < starts.length; u++) {
+    const from = starts[u].index + starts[u][0].length;
+    const next = u + 1 < starts.length ? starts[u + 1].index : line.length;
+    let end = from;
+    URL_IPV6_HOST.lastIndex = from;
+    if (URL_IPV6_HOST.exec(line) !== null) end = URL_IPV6_HOST.lastIndex;
+    while (end < next && end - from < MAX_URL_BODY && !URL_STOP.test(line[end])) end++;
+    if (end === from) continue;
+    const url = line.slice(starts[u].index, end).replace(/[.,;:!?]+$/, '');
     const host = urlTarget(url).host;
     if (!hosts.has(host)) {
       if (hosts.size > MAX_SUBJECTS_PER_FINDING) break;

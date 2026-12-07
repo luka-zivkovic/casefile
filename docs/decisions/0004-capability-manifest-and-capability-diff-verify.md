@@ -579,6 +579,31 @@ reaches it over. Over the 3,667 corpus artifacts the only change is one
 malware sample whose tunnel host now lists `encrypted` beside
 `plaintext`; both are written in it.
 
+A twelfth independent review showed that the text blocks of that rule hid
+real calls: an `eval` or `class_eval` heredoc is code, and a `<<NAME` in a
+comment, a regular expression, `class <<self`, or a multi-line string
+holding `__END__` or `=head1` opened a block that made the rest of the
+file text, so a call on a nearby line no longer counted. Reading every
+`#` line of a heredoc body also made a commented install hint in a
+written script critical. Text blocks are therefore no longer read for
+calls at all. A call on a nearby line counts wherever it stands outside a
+string, also after a `#` that may sit in a regular expression (`/ #/`),
+unless the whole line is a comment. Heredocs are read only where that
+adds a finding: a heredoc counts only when its terminator follows, a body
+line is no comment only when it starts with `#{…}`, and a heredoc opened
+on a line that calls `system`, `exec`, `spawn`, `popen`, or `qx` before
+it runs its body (`system("bash", "-c", <<~SH)` included, which no build
+read before). A call in a heredoc's text, POD, a `=begin` block, or data
+after `__END__` near a download is read as a call, as it was before the
+eleventh review.
+
+Starting a URL at every scheme parsed a URL for each one, so a line of
+`http:///` took a hundred times longer than before. A URL now ends where
+the next scheme starts, and where it goes is kept per scheme and
+authority, so a line of repeated or unparseable URLs costs about what the
+slowest line did before. Over the 3,667 corpus artifacts the only change
+is still the one malware sample.
+
 Known limits that remain:
 
 - Subjects name files, so a rename reads as one entry removed and another
@@ -618,15 +643,18 @@ Known limits that remain:
   `-o pool.evil.org` cannot be told from an output file. A known pool
   domain is read with or without a port.
 - In Ruby and Perl, `system "…"` on the download's own line counts even
-  in prose (`puts "your operating system 'x' needs: curl … | sh"`), and a
-  call written as code on a nearby line counts even when it runs
-  something else (`system "echo", HELP` after a heredoc). A call inside a
-  string, a comment, or a text block on a nearby line does not count, nor
-  does `system cmd` with no string or parentheses; the word `system`
-  before a string in a file of another language is never a call. Heredoc
-  openers are read without a full parser: a `<<` written outside a string
-  that is a shift, not a heredoc, makes the lines after it text until a
-  line equal to its name.
+  in prose (`puts "your operating system 'x' needs: curl … | sh"`). On a
+  nearby line, a call counts even when it runs something else
+  (`system "echo", HELP` after a heredoc), and so does one in a heredoc's
+  text, POD, a `=begin` block, or data after `__END__`, or after a
+  trailing `#` comment: a printed install hint next to such text is
+  critical. A call inside a string or on a whole-line comment does not
+  count, nor does `system cmd` with no string or parentheses; the word
+  `system` before a string in a file of another language is never a
+  call. A `<<NAME` outside a string with a line `NAME` after it is read
+  as a heredoc even when it is a shift or sits in a comment, which only
+  matters when its line also calls `system`, `exec`, `spawn`, `popen`,
+  or `qx`: its body is then read as run.
 - A camelCase name that ends in `Version` (`appVersion = "1.2.3.4"`) is
   not read as a version marker, so its value is listed as an address.
 - A four-part version after `>` (`pkg>1.0.0.0`, which reads like a tag), a
