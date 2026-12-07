@@ -324,19 +324,28 @@ export interface UrlTarget {
 /** Host and transport of a literal URL. A URL that does not parse has host `unknown`. */
 const TARGETS = new Map<string, UrlTarget>();
 const MAX_CACHED_TARGETS = 4096;
+/** Schemes whose host the URL parser reads after any run of slashes, and ends at `/`, `\\`, `?`, or `#`. */
+const SPECIAL_NETWORK_SCHEME = /^(?:https?|wss?|ftp)$/i;
 /**
- * Where a URL goes. Only its scheme and authority decide that, so the result
- * is kept per scheme and authority: a line of many URLs to one place, or of
- * many that cannot be parsed, is parsed once.
+ * Where a URL goes. For `http`, `https`, `ws`, `wss`, and `ftp` only the
+ * scheme and authority decide that, so the result is kept per scheme and
+ * authority: a line of many URLs to one place, or of many that cannot be
+ * parsed, is parsed once. The text is first cleaned as the URL parser cleans
+ * it (leading and trailing C0 controls and spaces cut, tabs and newlines
+ * removed), so the key names what the parser would read. Any other URL is
+ * parsed whole.
  */
 export function urlTarget(url: string): UrlTarget {
-  const slashes = url.indexOf('://');
-  if (slashes === -1) return parseUrlTarget(url);
-  // A special scheme skips extra slashes (`http:///host/` goes to `host`), so the authority starts after them.
-  const special = /^(?:https?|wss?|ftp|file)$/i.test(url.slice(0, slashes));
-  const rest = special ? url.slice(slashes + 3).replace(/^[/\\]+/, '') : url.slice(slashes + 3);
+  const clean = url.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '').replace(/[\t\n\r]/g, '');
+  const slashes = clean.indexOf('://');
+  if (slashes === -1 || !SPECIAL_NETWORK_SCHEME.test(clean.slice(0, slashes))) return parseUrlTarget(clean);
+  // The parser skips extra slashes and backslashes (`http:///host/` goes to `host`).
+  const rest = clean.slice(slashes + 3).replace(/^[/\\]+/, '');
   const cut = rest.search(/[/?#\\]/);
-  const key = url.slice(0, slashes + 3) + (cut === -1 ? rest : rest.slice(0, cut));
+  const authority = cut === -1 ? rest : rest.slice(0, cut);
+  // An authority that ends in a control or space is read whole, as the parser reads it then.
+  if (/[\u0000-\u0020]$/.test(authority)) return parseUrlTarget(clean);
+  const key = clean.slice(0, slashes + 3) + authority;
   let target = TARGETS.get(key);
   if (target === undefined) {
     if (TARGETS.size >= MAX_CACHED_TARGETS) TARGETS.clear();

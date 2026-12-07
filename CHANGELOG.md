@@ -85,10 +85,14 @@ All notable changes to Casefile are recorded here.
   method argument, an evaluated string), so `system "curl … | sh"` is no
   longer read as text. On the lines around a download, only such a call
   outside every string and off a whole-line comment counts, so printed
-  install hints and prose such as `"operating system '%s'"` stay text. A
-  heredoc opened on a line that calls `system`, `exec`, `spawn`, `popen`,
-  or `qx` before it, or with backticks, runs its body, and a heredoc line
-  that starts with `#{…}` is not a comment.
+  install hints and prose such as `"operating system '%s'"` stay text; so
+  does an `eval` of a string, a heredoc, or a variable (`eval "…"`,
+  `instance_eval "…"`, `eval cmd`, Perl `eval qq{…}`). A heredoc opened on
+  a line that calls `system`, `exec`, `spawn`, `popen`, or `qx` before it
+  (not a key or keyword argument such as `system:`), or with backticks,
+  runs its body, to the end of the file when no terminator follows. A `#`
+  line that holds interpolation (`#{…}`, Perl `@{[…]}` or `${\…}`) is read,
+  not skipped as a comment.
 - Development harnesses, not published: `scripts/capability-edit-bench.mjs`
   applies a catalog of edits to clean plugins and skills and scores what
   `verify` reports; `scripts/capability-replay.mjs` replays marketplace
