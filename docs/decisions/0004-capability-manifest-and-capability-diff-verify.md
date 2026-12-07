@@ -547,6 +547,38 @@ an IPv6 host in brackets (`http://[::ffff:203.0.113.9]/`) read as
 Over the same 3,667 corpus artifacts these fixes change no finding and no
 entry, compared with the ninth review's parent.
 
+An eleventh independent review reproduced two kinds of false critical and
+three fail-narrow readings in that rule and in the URL reading, fixed in
+the commit that follows it:
+
+- Prose that is not inside a quoted string (a heredoc's text, POD, a
+  `=begin` block, data after `__END__`) and a quoted string where `system`
+  follows punctuation (`--system 'pkg'`) counted as a call, so a printed
+  install hint was critical again. A `#` inside a regular expression
+  (`/ #/`) was read as a comment that hid a later call on the line, and a
+  call after a keyword inside an evaluated string was read as prose.
+  Patching the reading case by case traded one failure for another, so
+  the rule now follows where the call stands. On the download's own line
+  any `system "…"`, `exec "…"`, or `spawn "…"` counts. On the lines
+  around it, only one written as code counts: outside every quoted string
+  and comment, and outside heredoc bodies, POD, `=begin` blocks, and data.
+  A heredoc opened by a call or with backticks runs its body, and a
+  heredoc line that starts with `#{…}` is no comment.
+- A URL with a bracketed IPv6 host read on into a URL in its query
+  (`http://[::1]:8080/fetch?u=https://evil.example/p.sh`), so the second
+  host was lost; with an IPv4 or named host it was lost in every build.
+  Every scheme now starts a URL of its own, also inside another URL.
+- Older readings it found: a pool given as the next item of an argument
+  list (`["-o", "pool…:3333"]`) was not read, and a heredoc line starting
+  with `#{…}` was skipped as a comment.
+
+A fuzz run against the threat checks then showed that a code unit kept
+only the first transport of each host across its lines, the same loss the
+tenth review found on one line. A host now keeps every transport its unit
+reaches it over. Over the 3,667 corpus artifacts the only change is one
+malware sample whose tunnel host now lists `encrypted` beside
+`plaintext`; both are written in it.
+
 Known limits that remain:
 
 - Subjects name files, so a rename reads as one entry removed and another
@@ -585,11 +617,16 @@ Known limits that remain:
   `--url` or a config's `"url":` or `'url':`, and only with a port:
   `-o pool.evil.org` cannot be told from an output file. A known pool
   domain is read with or without a port.
-- Ruby and Perl `system "…"` after another word inside a quoted string
-  (`"sh -c system '…'"`) is read as prose, not a call, and the word
-  `system` before a string in a file of another language is never a call.
-  A Ruby or Perl call written another way than these keeps the nearby
-  download as text unless the call has parentheses.
+- In Ruby and Perl, `system "…"` on the download's own line counts even
+  in prose (`puts "your operating system 'x' needs: curl … | sh"`), and a
+  call written as code on a nearby line counts even when it runs
+  something else (`system "echo", HELP` after a heredoc). A call inside a
+  string, a comment, or a text block on a nearby line does not count, nor
+  does `system cmd` with no string or parentheses; the word `system`
+  before a string in a file of another language is never a call. Heredoc
+  openers are read without a full parser: a `<<` written outside a string
+  that is a shift, not a heredoc, makes the lines after it text until a
+  line equal to its name.
 - A camelCase name that ends in `Version` (`appVersion = "1.2.3.4"`) is
   not read as a version marker, so its value is listed as an address.
 - A four-part version after `>` (`pkg>1.0.0.0`, which reads like a tag), a

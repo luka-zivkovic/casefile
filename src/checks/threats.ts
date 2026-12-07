@@ -2459,16 +2459,21 @@ export function detectThreats(text: string, relFile: string, context: string, la
   const hostsOf = (ruleId: string, line: string, detail: string | undefined): CapabilityFact[] => {
     if (!NETWORK_SIGNALS.has(ruleId)) return [];
     if (unitHosts === undefined) {
-      // One past the per-finding subject limit is enough for the limit to show.
-      const hosts = new Map<string, CapabilityFact>();
+      // One past the per-finding subject limit is enough for the limit to show. A host keeps every
+      // transport the unit reaches it over, so the limit counts hosts, not facts.
+      const hosts = new Set<string>();
+      const facts = new Map<string, CapabilityFact>();
       for (const l of behavior) {
         if (hosts.size > MAX_SUBJECTS_PER_FINDING) break;
         if (!l.text.includes('://') && !l.text.includes('/dev/') && !DOTTED_QUAD.test(l.text) && !MINER_POOL.test(l.text) && !POOL_OPTION.test(l.text)) continue;
         for (const fact of threatNetworkFacts(l.text, { serviceHosts: minerHosts(l.text) })) {
-          if (fact.subject !== 'unknown' && !hosts.has(fact.subject)) hosts.set(fact.subject, fact);
+          if (fact.subject === 'unknown' || (!hosts.has(fact.subject) && hosts.size > MAX_SUBJECTS_PER_FINDING)) continue;
+          hosts.add(fact.subject);
+          const key = `${fact.subject}\u0000${String(fact.attributes?.transport)}`;
+          if (!facts.has(key)) facts.set(key, fact);
         }
       }
-      unitHosts = [...hosts.values()];
+      unitHosts = [...facts.values()];
     }
     // Only a capture, tunnel, or mining signal names a host in its detail; other details name files.
     const services = !SERVICE_SIGNALS.has(ruleId) ? [] : ruleId === 'capability/crypto-miner' ? poolHosts(line, detail) : [detail];
@@ -2526,10 +2531,11 @@ const CREDENTIAL_WINDOW = 1024;
 /** One past the per-finding limit, so a cut shows as `capability-limit` rather than a silent drop. */
 const MAX_POOL_HOSTS = MAX_SUBJECTS_PER_FINDING + 1;
 /**
- * A pool written with no scheme, as a miner's `-o` (also glued, `-opool…`) or
- * `--url` option, or a config's `"url"` or `'url'` key (xmrig's documented forms).
+ * A pool written with no scheme, as a miner's `-o` (also glued, `-opool…`, or
+ * the next item of a list, `"-o", "pool…"`) or `--url` option, or a config's
+ * `"url"` or `'url'` key (xmrig's documented forms).
  */
-const POOL_OPTION = /(?:^|[\s"'])(?:-o(?:\s+|=)?|--url(?:\s+|=))["']?(?=[A-Za-z0-9])|(["'])url\1\s*:\s*["'](?=[A-Za-z0-9])/;
+const POOL_OPTION = /(?:^|[\s"'])(?:-o(?:\s+|=)?|--url(?:\s+|=))["']?(?=[A-Za-z0-9])|(["'])(?:url\1\s*:|(?:-o|--url)\1\s*,)\s*["'](?=[A-Za-z0-9])/;
 const POOL_OPTIONS = new RegExp(POOL_OPTION.source, 'g');
 /** A name or address with a port: what a pool option holds (`-o out.bin` names no pool). */
 const POOL_WITH_PORT = /([A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,15})\.?:\d{1,5}(?!\d)/y;

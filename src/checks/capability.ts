@@ -155,14 +155,17 @@ const EXEC_SINK =
   /\b(eval|exec\w*|spawn\w*|system|popen|Popen|check_output|check_call|call|run|shell_exec|passthru)\s*\(|child_process|subprocess|os\.system|shell\s*=\s*True|\bqx\s*[({[\/|!'"]|%x[({[]|\bIO\.popen\b|\bOpen3\b/;
 /**
  * Ruby and Perl `system "…"`, `exec "…"`, or Ruby `spawn "…"` without
- * parentheses, in any position (`Kernel.system`, `CORE::system`, a block, a
- * condition, a method argument), read only in Ruby and Perl and not in a
- * comment, nor after another word inside a quoted string, so prose such as
- * `"operating system '%s'"` is no call.
+ * parentheses (`Kernel.system`, `CORE::system`, a block, a condition, a
+ * method argument, a string that is evaluated). Read only in Ruby and Perl.
+ * On a download's own line any such call counts; on the lines around it only
+ * one written as code (see `rubyPerlCodeCall`), so prose such as
+ * `"operating system '%s'"` or a heredoc's text is no call.
  */
 const RUBY_PERL_CALL = /\b(?:system|exec|spawn)\s+\\?["'`]/g;
-function rubyPerlCall(line: string): boolean {
-  if (line.search(RUBY_PERL_CALL) === -1) return false;
+const RUBY_PERL_WORD = /\b(?:system|exec|spawn)\s+\\?["'`]/;
+/** A call on a line around the download: outside every quoted string and before a `#` comment. */
+function rubyPerlCodeCall(line: string): boolean {
+  if (!RUBY_PERL_WORD.test(line)) return false;
   const { around } = quotedStrings(line);
   // A comment starts at a `#` outside any string, at the line's start or after a space (`$#a` is no comment).
   let comment = line.length;
@@ -175,13 +178,67 @@ function rubyPerlCall(line: string): boolean {
   for (const match of line.matchAll(RUBY_PERL_CALL)) {
     if (match.index >= comment) break;
     if (around[match.index] === -1) return true;
-    // Inside a string it is prose only after another word (`"operating system '%s'"`); right after the
-    // quote it may be code the string runs (`eval "system \"…\""`), so it counts.
-    let k = match.index - 1;
-    while (k > around[match.index] && /\s/.test(line[k])) k--;
-    if (k === around[match.index] || !/\w/.test(line[k])) return true;
   }
   return false;
+}
+
+/** Lines of Ruby or Perl source that are text, not code, and heredoc bodies that a call runs. */
+interface RubyPerlBlocks {
+  /** Heredoc bodies, POD, `=begin`…`=end`, and everything after `__END__` or `__DATA__`. */
+  prose: Uint8Array;
+  /** Heredoc bodies: string content, so a line that starts with `#{…}` is no comment. */
+  heredoc: Uint8Array;
+  /** Bodies of heredocs opened by a call (`system <<~SH`, `` <<`SH` ``): they run as shell. */
+  run: Uint8Array;
+}
+const HEREDOC_OPEN = /<<([~-]?)(["'`]?)([A-Za-z_]\w{0,63})\2/g;
+const CALL_BEFORE_HEREDOC = /\b(?:system|exec|spawn|popen|qx)\s*\(?\s*$/;
+/** Heredocs one line may open (`foo(<<A, <<B)`). */
+const MAX_HEREDOCS_PER_LINE = 8;
+function rubyPerlBlocks(lines: readonly string[], dialect: Dialect): RubyPerlBlocks {
+  const prose = new Uint8Array(lines.length);
+  const heredoc = new Uint8Array(lines.length);
+  const run = new Uint8Array(lines.length);
+  const pending: Array<{ id: string; run: boolean }> = [];
+  let block: RegExp | undefined;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (pending.length > 0) {
+      prose[i] = heredoc[i] = 1;
+      if (pending[0].run) run[i] = 1;
+      if (line.trim() === pending[0].id) pending.shift();
+      continue;
+    }
+    if (block !== undefined) {
+      prose[i] = 1;
+      if (block.test(line)) block = undefined;
+      continue;
+    }
+    if (/^__(?:END|DATA)__\s*$/.test(line) && (dialect === 'perl' || line.startsWith('__END__'))) {
+      prose.fill(1, i);
+      break;
+    }
+    if (dialect === 'perl' && /^=[A-Za-z]/.test(line)) {
+      prose[i] = 1;
+      if (!/^=cut\b/.test(line)) block = /^=cut\b/;
+      continue;
+    }
+    if (dialect === 'ruby' && /^=begin\b/.test(line)) {
+      prose[i] = 1;
+      block = /^=end\b/;
+      continue;
+    }
+    if (!line.includes('<<')) continue;
+    const { around } = quotedStrings(line);
+    for (const match of line.matchAll(HEREDOC_OPEN)) {
+      if (pending.length >= MAX_HEREDOCS_PER_LINE) break;
+      // `<<` inside a string (`puts "use <<EOF"`) opens nothing.
+      if (around[match.index] !== -1) continue;
+      const before = line.slice(Math.max(0, match.index - 40), match.index);
+      pending.push({ id: match[3], run: match[2] === '`' || CALL_BEFORE_HEREDOC.test(before) });
+    }
+  }
+  return { prose, heredoc, run };
 }
 /** Ruby and Perl backticks run their contents as a shell command. */
 const BACKTICK_COMMAND = /`[^`]*\b(?:curl|wget)\b[^`]*`/;
@@ -395,16 +452,18 @@ export function scanText(
   const { lines, truncatedLines } = splitLinesCapped(text);
   if (truncatedLines.length > 0) findings.push(truncationFinding(relFile, truncatedLines));
   const dialect = language === 'shell' ? undefined : scriptDialect(relFile, text);
-  // Whether each line holds a Ruby or Perl call without parentheses, read once per line.
+  const blocks = dialect === undefined ? undefined : rubyPerlBlocks(lines, dialect);
+  // Whether each line holds a Ruby or Perl call written as code, read once per line.
   const rubyCalls = new Map<number, boolean>();
-  const rubyCallAt = (k: number): boolean => {
+  const rubyCodeCallAt = (k: number): boolean => {
     let found = rubyCalls.get(k);
-    if (found === undefined) rubyCalls.set(k, (found = rubyPerlCall(lines[k])));
+    if (found === undefined) rubyCalls.set(k, (found = blocks !== undefined && blocks.prose[k] === 0 && rubyPerlCodeCall(lines[k])));
     return found;
   };
   for (let i = 0; i < lines.length; i++) {
     const current = lines[i];
-    if (isCommentLine(current.trim(), language)) continue;
+    // A heredoc line is string content: `#{…}` at its start is interpolation, not a comment.
+    if (isCommentLine(current.trim(), language) && blocks?.heredoc[i] !== 1) continue;
     // A pipe-to-shell / eval-download match on THIS line subsumes the generic
     // network-call rule for THIS line only (other lines still report freely).
     let networkSubsumedHere = false;
@@ -420,10 +479,10 @@ export function scanText(
       const textOnly =
         language !== 'shell' &&
         SHELL_DOWNLOAD_RULES.has(rule.ruleId) &&
-        !(dialect !== undefined && BACKTICK_COMMAND.test(current)) &&
+        !(blocks !== undefined && (BACKTICK_COMMAND.test(current) || RUBY_PERL_WORD.test(current) || blocks.run[i] === 1)) &&
         !lines
           .slice(Math.max(0, i - EXEC_WINDOW_BEFORE), i + EXEC_WINDOW_AFTER + 1)
-          .some((l, j) => EXEC_SINK.test(l) || (dialect !== undefined && rubyCallAt(Math.max(0, i - EXEC_WINDOW_BEFORE) + j)));
+          .some((l, j) => EXEC_SINK.test(l) || rubyCodeCallAt(Math.max(0, i - EXEC_WINDOW_BEFORE) + j));
       if (textOnly) {
         textHere = true;
         text ??= textLine(current);

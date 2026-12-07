@@ -349,15 +349,24 @@ export function networkFact(url: string): CapabilityFact {
 /** A `network` fact for a call whose destination is not a literal in the text. */
 export const UNKNOWN_NETWORK: CapabilityFact = { kind: 'network', subject: 'unknown', attributes: { transport: 'unknown' } };
 
+const URL_SCHEME = /\b(?:https?|wss?|ftps?):\/\//gi;
+/**
+ * What follows a scheme. `$` ends a URL too: in shell and templates it starts
+ * a variable, so the rest is not literal. An IPv6 host is written in brackets
+ * (`http://[::ffff:203.0.113.9]/`).
+ */
+const URL_BODY = /\[[0-9A-Fa-f:.]{2,45}\][^\s"'`<>()[\]{}\\|$]{0,300}|[^\s"'`<>()[\]{}\\|$]{1,300}/y;
 /** Literal URLs on a line, bounded so a long line stays linear. */
 export function literalUrls(line: string): string[] {
   const out: string[] = [];
   // The limit counts hosts, not URLs, so one host written many times cannot push another out.
   const hosts = new Set<string>();
-  // `$` ends a URL too: in shell and templates it starts a variable, so the rest is not literal.
-  // An IPv6 host is written in brackets (`http://[::ffff:203.0.113.9]/`).
-  for (const match of line.matchAll(/\b(?:https?|wss?|ftps?):\/\/(?:\[[0-9A-Fa-f:.]{2,45}\][^\s"'`<>()[\]{}\\|$]{0,300}|[^\s"'`<>()[\]{}\\|$]{1,300})/gi)) {
-    const url = match[0].replace(/[.,;:!?]+$/, '');
+  // Every scheme starts a URL, also one inside another URL's query (`…/fetch?u=https://…`).
+  for (const start of line.matchAll(URL_SCHEME)) {
+    URL_BODY.lastIndex = start.index + start[0].length;
+    const body = URL_BODY.exec(line);
+    if (body === null) continue;
+    const url = (start[0] + body[0]).replace(/[.,;:!?]+$/, '');
     const host = urlTarget(url).host;
     if (!hosts.has(host)) {
       if (hosts.size > MAX_SUBJECTS_PER_FINDING) break;
