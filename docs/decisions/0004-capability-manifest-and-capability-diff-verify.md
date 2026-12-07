@@ -673,8 +673,8 @@ the same rule, fixed in the commit that follows it:
   parentheses, a heredoc, a Perl variable, a Ruby name followed only by
   punctuation or a modifier, or a string that holds interpolation, a
   variable, backticks, or a call. `instance_eval(…)`, `class_eval(…)`, and
-  `module_eval(…)` with parentheses, which no build since the tenth
-  review's read, now count.
+  `module_eval(…)` with parentheses now count; no earlier build read them
+  as calls, though the tenth review's build read some of their strings.
 - Older gaps in reading heredocs, each confirmed to run in Ruby or Perl:
   a terminator was matched after trimming, so `SH ` or an indented `SH`
   after a plain `<<SH` ended a run heredoc early; names quoted with other
@@ -695,7 +695,54 @@ critical or host against the thirteenth or the eleventh review's build;
 against the twelfth review's build the only losses are keyword arguments
 such as `{ system: <<~P }`, which the thirteenth review chose to read as
 text. Hostile inputs of 1 to 4 MB take time linear in their size, within
-1.6 times the thirteenth review's build.
+1.6 times the thirteenth review's build. The fifteenth review showed the
+fuzz and timing claims too broad, as below.
+
+A fifteenth independent review found that the commit for the fourteenth
+review lost findings, read too much as a call, and was slower than it
+said, fixed in the commit that follows it:
+
+- An eval counted after a Ruby name only when punctuation or a modifier
+  followed it, so `eval Base64.decode64(…)`, `eval format(…)`, Perl's
+  `eval decode_base64(…)`, `eval sprintf(…)`, `eval join "", …`, and Ruby's
+  `eval "sys" + "tem cmd"` were text again, a loss against the thirteenth
+  review's build that hid a base64-to-exec pattern. The rule is now stated by what stays quiet: a block
+  (`instance_eval do`, `instance_eval(&block)`, which had become a false
+  critical), prose (a word and then another word), and a constant string
+  with nothing joined to it and no code after it. Everything else counts,
+  `eval @code` included. Reading a chain of names to the end of the line
+  for each eval had made a line of evals take 2.6 to 3.1 times as long as
+  before; nothing is chained now.
+- A symbol counted as a call wherever it stood, so a prompt heredoc
+  (`{ role: :system, content: <<~PROMPT }`, `prompts[:system] = <<~P`) or
+  a test double (`receive(:system).with(<<~SH)`) was run. A symbol now
+  counts only where it names the call (`send`, `public_send`, `__send__`,
+  `method`); Perl's `$prompt{system}` is a key.
+- The Perl interpolation forms were read in Ruby too, and `${…}` around
+  more than a name matched shell's `${VAR:-x}`, so commented install
+  hints became critical and a commented `curl` with a token read a host
+  and a secret. Each language now reads only its own forms, shell
+  parameter expansions are not Perl's, and Perl subscripts that run code
+  (`#$x[ `…` ]`, `#$h{ … }`), a loss against the eleventh review's build,
+  are read.
+- A `<<NAME` after a closed `#{…}` in a string counted as in
+  interpolation. Interpolation is now followed to its closing brace, and
+  a heredoc or call inside it is read as code: Perl `"@{[ <<EOF ]}"`,
+  Ruby `%x(#{<<~SH})` and `"ok: #{system(<<~SH)}"`, which no build read.
+- Older: a heredoc that a message call takes after a call on the same
+  line (`system("which uv") or abort(<<~MSG)`, Perl `… or die <<"EOF"`)
+  ran, so an install hint in the message was critical when it stood more
+  than three lines below the call; and an empty heredoc name (`<<""`),
+  which ends at the first empty line, was not read.
+
+Over the 3,667 corpus artifacts the only change is still the one malware
+sample. A rule-and-host fuzz of Ruby and Perl files with line shapes from
+the last three reviews, with the lines meant to be quiet above left out
+and each language given only its own interpolation forms, finds no lost
+critical or host against the fourteenth, thirteenth, or eleventh
+review's build. Hostile inputs of 1 and 4 MB, the fifteenth review's line
+of evals included, take time linear in their size, within about 1.4
+times the thirteenth review's build.
 
 Known limits that remain:
 
@@ -749,14 +796,18 @@ Known limits that remain:
   interpolation in a string (`msg = "#{system "sh", "-c", cmd}"`), nor a
   string that holds a call and is evaluated more than two lines before or
   three after the download; the word `system` before a string in a file
-  of another language is never a call. A `<<NAME` outside a string is
+  of another language is never a call. An eval counts on a constant
+  string when anything is joined to it or any code follows on its line
+  (`eval "use X; 1" or die "… $0"`). A `<<NAME` outside a string is
   read as a heredoc even when it is a shift or sits in a comment, which
-  only matters when a call word stands before it on its line, a symbol
-  included (`pp :system, <<~SH`): its body, up to the next line `NAME` or
-  to the end of the file, is then read as run. A Ruby character literal
-  that holds a quote (`?'`) is read as opening a string, which hides an
-  opener after it on its line, and a heredoc passed to another runner
-  (`Open3.pipeline`) is not run.
+  only matters when a call word stands before it on its line: its body,
+  up to the next line `NAME` or to the end of the file, is then read as
+  run. So a string over several lines that holds `system "… <<SQL` with no
+  line `SQL` after it runs the rest of the file. A heredoc after a message
+  call that follows a call (`system(x) or die <<EOF`) is read as the
+  message, not run. A Ruby character literal that holds a quote (`?'`) is
+  read as opening a string, which hides an opener after it on its line,
+  and a heredoc passed to another runner (`Open3.pipeline`) is not run.
 - A camelCase name that ends in `Version` (`appVersion = "1.2.3.4"`) is
   not read as a version marker, so its value is listed as an address.
 - A four-part version after `>` (`pkg>1.0.0.0`, which reads like a tag), a

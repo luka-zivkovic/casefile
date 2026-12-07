@@ -164,44 +164,75 @@ const EXEC_SINK =
 const RUBY_PERL_CALL = /\b(?:system|exec|spawn)\s+\\?["'`]/g;
 const RUBY_PERL_WORD = /\b(?:system|exec|spawn)\s+\\?["'`]/;
 /**
- * Interpolation that can run code inside a Ruby or Perl string, a heredoc's
- * included: Ruby `#{…}`, and Perl `@{…}` or `${…}` around anything but a
- * plain name (`@{[ `…` ]}`, `${ \ … }`, `@{ `…` }`; not `${HOME}`). A `#`
- * line that holds one may be a heredoc line that runs it (`# built by
- * #{`curl …`}`), so it is read, not skipped as a comment.
+ * Interpolation that can run code inside a string, a heredoc's included.
+ * Ruby: `#{…}`. Perl: `@{…}` or `${…}` around more than a plain name
+ * (`@{[ `…` ]}`, `${ \ … }`, `@{ `…` }`; not `${HOME}`, nor shell's
+ * `${VAR:-x}` or `${#a}`), and a subscript (`$x[ … ]`, `$h{ … }`,
+ * `$r->[ … ]`). A `#` line that holds one may be a heredoc line that runs
+ * it (`# built by #{`curl …`}`), so it is read, not skipped as a comment.
  */
-const INTERPOLATION = /#\{|[@$]\{(?!\s*\^?\w+\s*\})/;
+const INTERPOLATION: Record<Dialect, RegExp> = {
+  ruby: /#\{/,
+  perl: /[@$]\{(?!\s*[#!]|\s*\^?\w+\s*(?:\}|:?[-=+?]|[#%/,^]))|[$@]\w+(?:->)?[[{]/,
+};
+/** Where interpolation opens inside a string: Ruby `#{`, Perl `@{` or `${`. */
+function opensInterpolation(line: string, k: number, dialect: Dialect): boolean {
+  if (line[k + 1] !== '{') return false;
+  return dialect === 'ruby' ? line[k] === '#' : line[k] === '@' || line[k] === '$';
+}
+/**
+ * Which characters of a line are code: outside every quoted string, or
+ * inside interpolation that is still open in one (`"#{system(<<~SH)}"`).
+ */
+function codeMask(line: string, around: Int32Array, dialect: Dialect): Uint8Array {
+  const code = new Uint8Array(line.length);
+  let depth = 0;
+  for (let k = 0; k < line.length; k++) {
+    if (depth > 0) {
+      code[k] = 1;
+      if (line[k] === '{') depth++;
+      else if (line[k] === '}') depth--;
+    } else if (around[k] === -1) {
+      code[k] = 1;
+    } else if (opensInterpolation(line, k, dialect)) {
+      depth = 1;
+      k++;
+    }
+  }
+  return code;
+}
 /** `eval`, `instance_eval`, `class_eval`, `module_eval`. */
 const EVAL_WORD = /\b(?:\w+_)?eval\b/g;
 /**
- * What follows an eval word when it evaluates code that may run anything,
- * the download's command included: parentheses (`instance_eval(code)`), a
- * heredoc (`eval <<~RUBY`), a string or literal (group 1: `eval "…"`,
- * `eval %(…)`, Perl `eval qq{…}`), a Perl variable (`eval $code`), or a Ruby
- * name with nothing after it but punctuation or a modifier (`eval code`,
- * `eval code, binding`, `eval cmd if x`). A block (`instance_eval do`) and
- * prose (`eval the printed exports`) evaluate no string.
+ * What follows an eval word that evaluates code, which may run anything, the
+ * download's command included. Group 1 is a quoted string, read further in
+ * `rubyPerlCodeCall`. Everything else counts but a block
+ * (`instance_eval do`, `instance_eval(&block)`, Perl `eval {`) and prose, a
+ * word followed by another word (`eval the printed exports`).
  */
 const EVAL_ARGUMENT =
-  /\s*(?:\(|<<)|\s*(\\?["'`]|%[qQwWx]?[^\w\s]|qq?\s*[^\w\s])|\s+\$\w|\s+(?!(?:do|then|end|begin|if|unless|and|or|not|while|until|rescue)\b)[A-Za-z_]\w*(?:\.\w+[?!]?|::\w+|\[[^\]\n]{0,64}\])*\s*(?:$|[,;)}#]|(?:if|unless|rescue|and|or)\b|&&|\|\|)/y;
+  /\s*(?:\((?!\s*&)|<<|`|%x|%[qQ]?[^\w\s]|qq?\s*[^\w\s])|\s*\\?(["'])|\s+(?!(?:do|then|end|begin|if|unless|and|or|not|while|until|rescue)\b)(?![A-Za-z_]\w{0,63}[ \t]+(?!(?:if|unless|rescue|and|or|while|until)\b)[A-Za-z])[$@A-Za-z_]/y;
 /**
- * Code in an evaluated string: interpolation, a variable, backticks, or a
- * call. A string with none (`eval "use JSON::PP; 1"`) runs only itself, and
- * shell text (`eval "$(pyenv init -)"`) is none.
+ * Code in or after an evaluated string: interpolation, a variable,
+ * backticks, or a call. A string with none (`eval "use JSON::PP; 1"`) runs
+ * only itself, and shell text (`eval "$(pyenv init -)"`) is none.
  */
 const CODE_IN_STRING = /#\{|[$@][{\w]|`|\b(?:system|exec|spawn|popen\w*|qx|eval)\b/g;
+/** What may follow a constant evaluated string when nothing is joined to it. */
+const STRING_ALONE = /\s*(?:$|[);}\],#?]|(?:or|and|if|unless|then)\b|&&|\|\|)/y;
 /**
  * A call on a line around the download: outside every quoted string, on a
  * line that is not a whole-line comment (one that holds interpolation runs
  * it, so it is read). A `#` later on the line may open a comment or sit in a
  * regular expression (`/ #/`), so it hides nothing. A call is `system "…"`,
- * `exec "…"`, `spawn "…"`, or code evaluated from a string or variable.
+ * `exec "…"`, `spawn "…"`, or an eval of code: anything but a block, prose,
+ * or a constant string with nothing joined to it.
  */
-function rubyPerlCodeCall(line: string): boolean {
+function rubyPerlCodeCall(line: string, dialect: Dialect): boolean {
   const evaluates = line.includes('eval');
   if (!evaluates && !RUBY_PERL_WORD.test(line)) return false;
-  if (line.trimStart().startsWith('#') && !INTERPOLATION.test(line)) return false;
-  const { around } = quotedStrings(line);
+  if (line.trimStart().startsWith('#') && !INTERPOLATION[dialect].test(line)) return false;
+  const { around, endOf } = quotedStrings(line);
   for (const match of line.matchAll(RUBY_PERL_CALL)) if (around[match.index] === -1) return true;
   if (!evaluates) return false;
   // Where code last appears on the line, so that each evaluated string costs one comparison.
@@ -212,33 +243,45 @@ function rubyPerlCodeCall(line: string): boolean {
     EVAL_ARGUMENT.lastIndex = match.index + match[0].length;
     const argument = EVAL_ARGUMENT.exec(line);
     if (argument === null) continue;
-    if (argument[1] === undefined || lastCode >= argument.index + argument[0].length - argument[1].length) return true;
+    if (argument[1] === undefined) return true;
+    const quote = argument.index + argument[0].length - 1;
+    const end = endOf.get(quote);
+    // An unclosed string, code in or after it, or more joined to it (`"sys" + "tem cmd"`) counts.
+    if (end === undefined || lastCode >= quote) return true;
+    STRING_ALONE.lastIndex = end;
+    if (!STRING_ALONE.test(line)) return true;
   }
   return false;
 }
 
 /**
- * Lines of Ruby or Perl heredoc bodies that a call runs as shell: the heredoc
- * is opened on a line that calls `system`, `exec`, `spawn`, `popen` (also
- * `popen3`), `capture2`, `capture3`, or `qx` before it (`system <<~SH`,
- * `system("sh", "-c", <<SH)`, `Kernel.send(:system, <<~SH)`), with
- * backticks, or inside backticks (`` `#{<<~SH}` ``). Read only where that
- * adds a finding: every line is searched for openers, also inside other
- * heredocs and text; a body starts both right after its line and after an
- * earlier heredoc's terminator on that line, so a misread opener hides
- * none; a terminator must stand as Ruby and Perl require (alone on its line,
- * indented only after `<<~` or `<<-`), and a run heredoc with no terminator
- * after it runs to the end of the file.
+ * Lines of Ruby or Perl heredoc bodies that a call runs as shell. The heredoc
+ * is opened after a call word on its line (`system <<~SH`,
+ * `system("sh", "-c", <<SH)`, `Kernel.send(:system, <<~SH)`, `%x(#{<<~SH})`)
+ * with no message call between them (`system("which uv") or abort(<<~MSG)`
+ * prints the message), with backticks, or inside backticks
+ * (`` `#{<<~SH}` ``). Read only where that adds a finding: every line is
+ * searched for openers, also inside other heredocs and text and inside
+ * interpolation; a body starts both right after its line and after an
+ * earlier heredoc's terminator on that line, so a misread opener hides none;
+ * a terminator must stand as Ruby and Perl require (alone on its line,
+ * indented only after `<<~` or `<<-`; an empty name ends at an empty line),
+ * and a run heredoc with no terminator after it runs to the end of the file.
  */
-const HEREDOC_OPEN_RUBY = /<<([~-]?)(?:"([^"\n]{1,64})"|'([^'\n]{1,64})'|`([^`\n]{1,64})`|\\?([\p{L}_][\p{L}\p{N}_]{0,63}))/gu;
+const HEREDOC_OPEN_RUBY = /<<([~-]?)(?:"([^"\n]{0,64})"|'([^'\n]{0,64})'|`([^`\n]{0,64})`|\\?([\p{L}_][\p{L}\p{N}_]{0,63}))/gu;
 /** Perl also allows a space before a quoted name (`<< "EOF"`). */
-const HEREDOC_OPEN_PERL = /<<([~-]?)(?:\s*"([^"\n]{1,64})"|\s*'([^'\n]{1,64})'|\s*`([^`\n]{1,64})`|\\?([\p{L}_][\p{L}\p{N}_]{0,63}))/gu;
+const HEREDOC_OPEN_PERL = /<<([~-]?)(?:\s*"([^"\n]{0,64})"|\s*'([^'\n]{0,64})'|\s*`([^`\n]{0,64})`|\\?([\p{L}_][\p{L}\p{N}_]{0,63}))/gu;
 /**
- * A call word, not a key or keyword argument (`system:`, `system =>`,
- * `:system =>`) or an assignment (`system =`). A symbol counts, as it can
- * name the call (`send(:system, …)`).
+ * A call word: `system`, `exec`, `spawn`, `popen` (`popen3` included),
+ * `capture2`, `capture3`, `qx`, `%x`. A symbol counts only where it names
+ * the call (`send(:system, …)`, `method(:exec)`), so `role: :system` and
+ * `receive(:system)` do not; a key or keyword argument (`system:`,
+ * `system =>`, Perl `{system}`) and an assignment (`system =`) never do.
  */
-const CALL_WORD = /\b(?:system|exec|spawn|popen\w*|capture[23]e?|qx)\b(?!\s*(?::(?!:)|=(?![=~])))/g;
+const CALL_WORD =
+  /(?:(?<!(?<!:):)\b|(?<=\b(?:public_send|__send__|send|method)\s*\(?\s*:))(?:system|exec|spawn|popen\w*|capture[23]e?|qx)\b(?!\s*(?::(?!:)|=(?![=~])|\}))|%x(?=[^\w\s])/g;
+/** A call that prints or raises a message, which a heredoc after it is (`or die <<"EOF"`). */
+const MESSAGE_WORD = /\b(?:die|abort|warn|raise|fail|puts|print|printf|say|croak|confess|carp|cluck)\b/g;
 interface HeredocOpener {
   index: number;
   indented: boolean;
@@ -271,9 +314,9 @@ function rubyPerlRunHeredocs(lines: readonly string[], dialect: Dialect): Uint8A
   };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (line.length > 0 && names.has(line)) record(exact, line, i);
+    if (names.has(line)) record(exact, line, i);
     const name = line.replace(/^[ \t]+/, '');
-    if (name.length > 0 && names.has(name)) record(indented, name, i);
+    if (names.has(name)) record(indented, name, i);
   }
   const terminatorAfter = (opener: HeredocOpener, i: number): number => {
     const at = (opener.indented ? indented : exact).get(opener.name);
@@ -297,27 +340,23 @@ function rubyPerlRunHeredocs(lines: readonly string[], dialect: Dialect): Uint8A
   for (const [i, found] of openers) {
     const line = lines[i];
     const { around } = quotedStrings(line);
-    // Call words outside strings, in order, so the first one tells whether any stands before an opener.
-    let firstCall = -1;
-    for (const match of line.matchAll(CALL_WORD)) {
-      if (around[match.index] === -1) {
-        firstCall = match.index;
-        break;
-      }
-    }
-    // The last `#{` before each opener, found in one pass because openers come in order.
-    let interpolation = -1;
-    let next = line.indexOf('#{');
+    const code = codeMask(line, around, dialect);
+    // Calls and message calls written as code, in order, walked with the openers.
+    const calls = [...line.matchAll(CALL_WORD)].map((m) => m.index).filter((at) => code[at] === 1);
+    const messages = [...line.matchAll(MESSAGE_WORD)].map((m) => m.index).filter((at) => code[at] === 1);
+    let call = -1;
+    let nextCall = 0;
+    let message = -1;
+    let nextMessage = 0;
     let from = i;
     for (const opener of found) {
-      while (next !== -1 && next < opener.index) {
-        interpolation = next;
-        next = line.indexOf('#{', next + 1);
-      }
+      while (nextCall < calls.length && calls[nextCall] < opener.index) call = calls[nextCall++];
+      while (nextMessage < messages.length && messages[nextMessage] < opener.index) message = messages[nextMessage++];
       const quote = around[opener.index];
-      // `<<` inside a string opens nothing (`puts "use <<EOF"`), unless it is interpolated (`"#{<<~SH}"`).
-      if (quote !== -1 && interpolation <= quote) continue;
-      const runs = opener.backticks || (firstCall !== -1 && firstCall < opener.index) || (quote !== -1 && line[quote] === '`');
+      // `<<` inside a string opens nothing (`puts "use <<EOF"`), unless it is in interpolation (`"#{<<~SH}"`).
+      if (code[opener.index] !== 1) continue;
+      const runs =
+        opener.backticks || (call !== -1 && message < call) || (quote !== -1 && line[quote] === '`');
       const end = terminatorAfter(opener, from);
       if (runs) {
         markRun(from, end);
@@ -554,13 +593,13 @@ export function scanText(
   const rubyCalls = new Map<number, boolean>();
   const rubyCodeCallAt = (k: number): boolean => {
     let found = rubyCalls.get(k);
-    if (found === undefined) rubyCalls.set(k, (found = dialect !== undefined && rubyPerlCodeCall(lines[k])));
+    if (found === undefined) rubyCalls.set(k, (found = dialect !== undefined && rubyPerlCodeCall(lines[k], dialect)));
     return found;
   };
   for (let i = 0; i < lines.length; i++) {
     const current = lines[i];
     // In Ruby and Perl a `#` line that holds interpolation may be a heredoc line that runs it.
-    if (isCommentLine(current.trim(), language) && !(dialect !== undefined && INTERPOLATION.test(current))) continue;
+    if (isCommentLine(current.trim(), language) && !(dialect !== undefined && INTERPOLATION[dialect].test(current))) continue;
     // A pipe-to-shell / eval-download match on THIS line subsumes the generic
     // network-call rule for THIS line only (other lines still report freely).
     let networkSubsumedHere = false;
