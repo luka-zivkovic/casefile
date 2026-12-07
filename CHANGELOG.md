@@ -85,14 +85,23 @@ All notable changes to Casefile are recorded here.
   method argument, an evaluated string), so `system "curl … | sh"` is no
   longer read as text. On the lines around a download, only such a call
   outside every string and off a whole-line comment counts, so printed
-  install hints and prose such as `"operating system '%s'"` stay text; so
-  does an `eval` of a string, a heredoc, or a variable (`eval "…"`,
-  `instance_eval "…"`, `eval cmd`, Perl `eval qq{…}`). A heredoc opened on
-  a line that calls `system`, `exec`, `spawn`, `popen`, or `qx` before it
-  (not a key or keyword argument such as `system:`), or with backticks,
-  runs its body, to the end of the file when no terminator follows. A `#`
-  line that holds interpolation (`#{…}`, Perl `@{[…]}` or `${\…}`) is read,
-  not skipped as a comment.
+  install hints and prose such as `"operating system '%s'"` stay text. An
+  `eval`, `instance_eval`, `class_eval`, or `module_eval` near a download
+  also counts as a call when it evaluates code: with parentheses, a
+  heredoc, a variable (`eval cmd`, `eval $code`), or a string that holds
+  interpolation, a variable, backticks, or a call. A constant string
+  (`eval "use JSON::PP; 1"`), shell text (`eval "$(pyenv init -)"`), a
+  block (`instance_eval do`), and prose do not. A heredoc opened on a line
+  that calls `system`, `exec`, `spawn`, `popen` (`popen3` included),
+  `capture2`, `capture3`, or `qx` before it, a symbol for one included
+  (`send(:system, <<~SH)`) but not a key or keyword argument (`system:`,
+  `system =>`), or one opened with or inside backticks, runs its body, to
+  the end of the file when no terminator follows. Heredoc names may be
+  quoted with any characters, use non-ASCII letters, or follow Perl's
+  `<< "EOF"` and `<<\EOF`; a terminator must stand alone on its line,
+  indented only after `<<~` or `<<-`. A `#` line that holds interpolation
+  (Ruby `#{…}`, Perl `@{…}` or `${…}` around more than a name) is read, not
+  skipped as a comment, and a call in it counts.
 - Development harnesses, not published: `scripts/capability-edit-bench.mjs`
   applies a catalog of edits to clean plugins and skills and scores what
   `verify` reports; `scripts/capability-replay.mjs` replays marketplace

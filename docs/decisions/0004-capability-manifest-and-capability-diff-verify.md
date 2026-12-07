@@ -640,14 +640,62 @@ The reviewer's fuzzer then showed two older fail-narrow readings:
   read as text. An `eval`, `instance_eval`, `class_eval`, or `module_eval`
   of a string, a heredoc, a `%(…)` or `qq{…}` literal, or a variable
   (`eval cmd`, `eval $code`), outside a string on a nearby line, now
-  counts as a call. No build read these before; `eval(…)` was read.
+  counts as a call. The tenth review's build read some of these through
+  the call at the string's start, and `eval(…)` was read in every build.
 
 Over the 3,667 corpus artifacts these fixes change nothing beyond the one
-malware sample. Against the eleventh review's build the reviewer's
-fuzzer, compared by rule and host, finds no lost critical or host in
-Ruby and Perl files; against the tenth review's build the only losses
-are a printed string that starts with a call (`puts "system \"x\""`) near
-a download, which the eleventh review chose to read as text.
+malware sample. The record of this commit also said that the reviewer's
+fuzzer found no lost critical or host against the eleventh review's
+build, and that the only losses against the tenth review's build were a
+printed string that starts with a call (`puts "system \"x\""`); the
+fourteenth review showed both too broad, as below.
+
+A fourteenth independent review found that the commit for the thirteenth
+review lost findings and read too much as a call, and found older gaps in
+the same rule, fixed in the commit that follows it:
+
+- Perl interpolation written with spaces or as another block
+  (`#@{ [ … ] }`, `#${ \ … }`, `#@{ `…` }`) was still skipped as a
+  comment, a loss against the eleventh review's build. A `#` line is now
+  read when it holds Ruby `#{…}`, or Perl `@{…}` or `${…}` around anything
+  but a plain name (`${HOME}` stays a comment), and a call in such a line
+  counts near a download (`# #{system "sh", "-c", cmd}` in a heredoc).
+- The thirteenth review's exclusion of symbols dropped calls made by name
+  (`Kernel.send(:system, <<~SH)`, `public_send(:exec, …)`,
+  `method(:system).call(…)`). A symbol is a call word again; a key or
+  keyword argument (`system:`, `system =>`, `:system =>`, Perl's
+  `system => <<~EOS`) and an assignment are not.
+- Any `eval` before a string or a word counted, so shell setup text in a
+  written or printed heredoc (`eval "$(pyenv init -)"`, `eval
+  "$(brew shellenv)"`), Perl's module check (`eval "use JSON::PP; 1"`),
+  Ruby blocks (`instance_eval do`), and prose (`eval the printed
+  exports`) made an install hint critical. An eval now counts with
+  parentheses, a heredoc, a Perl variable, a Ruby name followed only by
+  punctuation or a modifier, or a string that holds interpolation, a
+  variable, backticks, or a call. `instance_eval(…)`, `class_eval(…)`, and
+  `module_eval(…)` with parentheses, which no build since the tenth
+  review's read, now count.
+- Older gaps in reading heredocs, each confirmed to run in Ruby or Perl:
+  a terminator was matched after trimming, so `SH ` or an indented `SH`
+  after a plain `<<SH` ended a run heredoc early; names quoted with other
+  characters (`<<~"SH-1"`, `<<"END SH"`), non-ASCII names, Perl's
+  `<< "SH"` and `<<\SH`, and a heredoc opened inside interpolation
+  (`` `#{<<~SH}` ``, `system "#{<<~SH}"`) were not read; an earlier opener
+  on the same line, misread or past the eighth, hid a run heredoc after
+  it; and `Open3.popen3` and `Open3.capture2e` did not run their heredoc.
+  A terminator now stands alone on its line, indented only after `<<~`
+  or `<<-`; a body is run from right after its line as well as from an
+  earlier heredoc's terminator on that line; every opener on a line is
+  read; and `popen3`, `capture2`, and `capture3` are call words.
+
+Over the 3,667 corpus artifacts the only change is still the one malware
+sample. A rule-and-host fuzz of Ruby and Perl files with line shapes from
+both reviews, the lines meant to be quiet above left out, finds no lost
+critical or host against the thirteenth or the eleventh review's build;
+against the twelfth review's build the only losses are keyword arguments
+such as `{ system: <<~P }`, which the thirteenth review chose to read as
+text. Hostile inputs of 1 to 4 MB take time linear in their size, within
+1.6 times the thirteenth review's build.
 
 Known limits that remain:
 
@@ -692,18 +740,23 @@ Known limits that remain:
   nearby line, a call counts even when it runs something else
   (`system "echo", HELP` after a heredoc), and so does one in a heredoc's
   text, POD, a `=begin` block, or data after `__END__`, or after a
-  trailing `#` comment, and so does any `eval` of a string or a variable,
-  and a `#` line that holds interpolation is read even where it is a
-  comment: a printed install hint next to such text is critical. A call
-  inside a string or on a whole-line comment does not count, nor does
-  `system cmd` with no string or parentheses, nor a string that holds a
-  call and is evaluated more than two lines before or three after the
-  download; the word `system` before a string in a file of another
-  language is never a call. A `<<NAME` outside a string is read as a
-  heredoc even when it is a shift or sits in a comment, which only
-  matters when its line also calls `system`, `exec`, `spawn`, `popen`, or
-  `qx` before it: its body, up to the next line `NAME` or to the end of
-  the file, is then read as run.
+  trailing `#` comment, and so does an eval of code (shell text that
+  evaluates a variable, `eval "$INIT"`, included), and a `#` line that
+  holds interpolation is read even where it is a comment: a printed
+  install hint next to such text is critical. A call inside a string or
+  on a whole-line comment with no interpolation does not count, nor does
+  `system cmd` with no string or parentheses, nor a call inside
+  interpolation in a string (`msg = "#{system "sh", "-c", cmd}"`), nor a
+  string that holds a call and is evaluated more than two lines before or
+  three after the download; the word `system` before a string in a file
+  of another language is never a call. A `<<NAME` outside a string is
+  read as a heredoc even when it is a shift or sits in a comment, which
+  only matters when a call word stands before it on its line, a symbol
+  included (`pp :system, <<~SH`): its body, up to the next line `NAME` or
+  to the end of the file, is then read as run. A Ruby character literal
+  that holds a quote (`?'`) is read as opening a string, which hides an
+  opener after it on its line, and a heredoc passed to another runner
+  (`Open3.pipeline`) is not run.
 - A camelCase name that ends in `Version` (`appVersion = "1.2.3.4"`) is
   not read as a version marker, so its value is listed as an address.
 - A four-part version after `>` (`pkg>1.0.0.0`, which reads like a tag), a
