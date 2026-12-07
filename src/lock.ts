@@ -1,6 +1,20 @@
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
-import { canonicalReportContent, canonicalizeFinding } from './report.js';
+import {
+  attributeKind,
+  CAPABILITY_KINDS,
+  canonicalManifest,
+  capabilityDriftEmpty,
+  classifyCapabilityDrift,
+  KIND_ATTRIBUTES,
+  MAX_EVIDENCE,
+  MAX_STORED_TEXT,
+  ORDERED_ATTRIBUTES,
+  type CapabilityDrift,
+  type CapabilityEntry,
+  type CapabilityEvidence,
+} from './capabilities.js';
+import { canonicalReportContent, canonicalizeFinding, hasUnmarkedControls, sanitizeText } from './report.js';
 import { INCOMPLETE_ANALYSIS_RULES, scanArtifact } from './scan.js';
 import type { ArtifactType, Finding, Report, ReportPolicy, Severity } from './types.js';
 
@@ -24,6 +38,8 @@ export interface CasefileLock {
     /** Includes capability/* evidence emitted by the current scanner. */
     activeFindings: Finding[];
     suppressedFindings: Finding[];
+    /** The report's capability manifest (ADR-0004), in canonical order. */
+    capabilities: CapabilityEntry[];
   };
   digest: { algorithm: 'sha256'; digest: string };
 }
@@ -65,6 +81,9 @@ export interface LockDrift {
     removed: FindingEvidence[];
     changed: ChangedFinding[];
   };
+  /** What the artifact can do now compared with the lock. Extra evidence
+   * attached to a failure; byte drift alone already fails verification. */
+  capabilities: CapabilityDrift;
 }
 
 export interface LockVerification {
@@ -134,6 +153,7 @@ export function canonicalLockContent(lock: Omit<CasefileLock, 'digest'> | Casefi
     snapshot: {
       activeFindings: sortedFindings(lock.snapshot.activeFindings),
       suppressedFindings: sortedFindings(lock.snapshot.suppressedFindings),
+      capabilities: canonicalManifest(lock.snapshot.capabilities),
     },
   });
 }
@@ -191,13 +211,24 @@ export function createLock(report: Report): CasefileLock {
       suppressedFindings: sortedFindings(
         report.suppressed.map((finding) => canonicalizeFinding(finding, report.artifact.path)),
       ),
+      capabilities: canonicalManifest(report.capabilities),
     },
     reportIdentity: { algorithm: 'sha256', digest: report.identity.digest },
   };
-  return {
+  const lock: CasefileLock = {
     ...withoutDigest,
     digest: { algorithm: 'sha256', digest: sha256(canonicalLockContent(withoutDigest)) },
   };
+  // Casefile never writes a lock that its own validation, and so `verify`, would refuse.
+  try {
+    validateLock(JSON.parse(JSON.stringify(lock)));
+  } catch (error) {
+    if (error instanceof LockValidationError) {
+      throw new LockValidationError(`Casefile built a lock it cannot read back (${error.message}); this is a Casefile bug`);
+    }
+    throw error;
+  }
+  return lock;
 }
 
 export function createArtifactLock(inputPath: string, options: LockScanOptions = {}): CasefileLock {
@@ -247,13 +278,18 @@ function parseFinding(value: unknown, label: string): Finding {
     throw new LockValidationError(`${label}.severity is invalid`);
   }
   const file = requireString(finding.file, `${label}.file`);
-  if (path.posix.isAbsolute(file) || path.win32.isAbsolute(file)) {
+  // Casefile writes artifact paths joined with `/`; `\` and `C:` are part of a file name there.
+  if (path.posix.isAbsolute(file)) {
     throw new LockValidationError(`${label}.file must be relative to the artifact`);
   }
+  // Casefile writes paths with every control character marked, and messages sanitized.
+  if (hasUnmarkedControls(file)) throw new LockValidationError(`${label}.file holds control characters`);
+  const message = requireString(finding.message, `${label}.message`);
+  if (sanitizeText(message) !== message) throw new LockValidationError(`${label}.message holds control characters`);
   const parsed: Finding = {
-    ruleId: requireString(finding.ruleId, `${label}.ruleId`),
+    ruleId: requireCleanText(finding.ruleId, `${label}.ruleId`),
     severity,
-    message: requireString(finding.message, `${label}.message`),
+    message,
     file,
   };
   if (finding.line !== undefined) {
@@ -268,6 +304,74 @@ function parseFinding(value: unknown, label: string): Finding {
 function parseFindings(value: unknown, label: string): Finding[] {
   if (!Array.isArray(value)) throw new LockValidationError(`${label} must be an array`);
   return value.map((finding, index) => parseFinding(finding, `${label}[${index}]`));
+}
+
+const KINDS = new Set<string>(CAPABILITY_KINDS);
+
+function parseEvidence(value: unknown, label: string): CapabilityEvidence {
+  const evidence = requireRecord(value, label);
+  requireKeys(evidence, ['ruleId', 'file'], ['line'], label);
+  const file = requireString(evidence.file, `${label}.file`);
+  // Casefile writes artifact paths joined with `/`; `\` and `C:` are part of a file name there.
+  if (path.posix.isAbsolute(file) || file.split('/').includes('..')) {
+    throw new LockValidationError(`${label}.file must be relative to the artifact and stay inside it`);
+  }
+  if (hasUnmarkedControls(file)) throw new LockValidationError(`${label}.file holds control characters`);
+  const parsed: CapabilityEvidence = { ruleId: requireCleanText(evidence.ruleId, `${label}.ruleId`), file };
+  if (evidence.line !== undefined) {
+    if (!Number.isInteger(evidence.line) || (evidence.line as number) < 1) {
+      throw new LockValidationError(`${label}.line must be a positive integer`);
+    }
+    parsed.line = evidence.line as number;
+  }
+  return parsed;
+}
+
+/** Manifest text as Casefile writes it: sanitized, and no longer than a clipped text. */
+function requireCleanText(value: unknown, label: string): string {
+  const text = requireString(value, label);
+  if (hasUnmarkedControls(text)) throw new LockValidationError(`${label} holds control characters`);
+  if (text.length > MAX_STORED_TEXT) throw new LockValidationError(`${label} is longer than ${MAX_STORED_TEXT} characters`);
+  return text;
+}
+
+function parseCapabilities(value: unknown, label: string): CapabilityEntry[] {
+  if (!Array.isArray(value)) throw new LockValidationError(`${label} must be an array`);
+  const entries = value.map((item, index): CapabilityEntry => {
+    const at = `${label}[${index}]`;
+    const entry = requireRecord(item, at);
+    requireKeys(entry, ['kind', 'subject', 'attributes', 'evidence'], [], at);
+    if (typeof entry.kind !== 'string' || !KINDS.has(entry.kind)) throw new LockValidationError(`${at}.kind is invalid`);
+    const kind = entry.kind as CapabilityEntry['kind'];
+    const subject = requireCleanText(entry.subject, `${at}.subject`);
+    const rawAttributes = requireRecord(entry.attributes, `${at}.attributes`);
+    const attributes: Record<string, string[]> = {};
+    for (const [name, values] of Object.entries(rawAttributes)) {
+      // Names are checked before they are quoted in an error, so the message holds no lock text.
+      if (!KIND_ATTRIBUTES[kind].has(name)) throw new LockValidationError(`${at}.attributes has an attribute name that kind ${kind} does not use`);
+      if (!Array.isArray(values) || values.length === 0) throw new LockValidationError(`${at}.attributes.${name} must be a non-empty array`);
+      attributes[name] = values.map((v, i) => requireCleanText(v, `${at}.attributes.${name}[${i}]`));
+      const kindOf = attributeKind(name);
+      if (kindOf === 'ordered' && attributes[name].some((v) => !ORDERED_ATTRIBUTES[name].includes(v))) {
+        throw new LockValidationError(`${at}.attributes.${name} has an unknown value`);
+      }
+      if (kindOf === 'count' && (attributes[name].length !== 1 || !/^[1-9][0-9]{0,9}$/.test(attributes[name][0]))) {
+        throw new LockValidationError(`${at}.attributes.${name} must hold one positive count`);
+      }
+    }
+    if (!Array.isArray(entry.evidence) || entry.evidence.length === 0 || entry.evidence.length > MAX_EVIDENCE) {
+      throw new LockValidationError(`${at}.evidence must be an array of 1 to ${MAX_EVIDENCE} items`);
+    }
+    const evidence = entry.evidence.map((e, i) => parseEvidence(e, `${at}.evidence[${i}]`));
+    return { kind, subject, attributes, evidence };
+  });
+  // Casefile writes the manifest in canonical form: sorted, with no repeated entry, value, or evidence.
+  if (JSON.stringify(entries) !== JSON.stringify(canonicalManifest(entries))) {
+    throw new LockValidationError(`${label} is not in canonical form (sorted, with no repeated entry, value, or evidence)`);
+  }
+  const keys = new Set(entries.map((entry) => `${entry.kind}\0${entry.subject}`));
+  if (keys.size !== entries.length) throw new LockValidationError(`${label} repeats a kind and subject`);
+  return entries;
 }
 
 /** Parse, structurally validate, and authenticate a lock before it is used for any scan. */
@@ -314,7 +418,7 @@ export function validateLock(value: unknown): CasefileLock {
   }
 
   const snapshot = requireRecord(lock.snapshot, 'lock.snapshot');
-  requireKeys(snapshot, ['activeFindings', 'suppressedFindings'], [], 'lock.snapshot');
+  requireKeys(snapshot, ['activeFindings', 'suppressedFindings', 'capabilities'], [], 'lock.snapshot');
 
   const digest = requireRecord(lock.digest, 'lock.digest');
   requireKeys(digest, ['algorithm', 'digest'], [], 'lock.digest');
@@ -346,6 +450,7 @@ export function validateLock(value: unknown): CasefileLock {
     snapshot: {
       activeFindings: parseFindings(snapshot.activeFindings, 'lock.snapshot.activeFindings'),
       suppressedFindings: parseFindings(snapshot.suppressedFindings, 'lock.snapshot.suppressedFindings'),
+      capabilities: parseCapabilities(snapshot.capabilities, 'lock.snapshot.capabilities'),
     },
     digest: { algorithm: 'sha256', digest: requireHash(digest.digest, 'lock.digest.digest') },
   };
@@ -464,6 +569,10 @@ export function verifyArtifact(
       actualSnapshot.activeFindings,
       actualSnapshot.suppressedFindings,
     ),
+    capabilities: classifyCapabilityDrift(
+      canonicalManifest(lock.snapshot.capabilities),
+      canonicalManifest(report.capabilities),
+    ),
   };
   const exact =
     !drift.artifact.changed &&
@@ -473,6 +582,7 @@ export function verifyArtifact(
     !drift.reportIdentity.changed &&
     drift.findings.added.length === 0 &&
     drift.findings.removed.length === 0 &&
-    drift.findings.changed.length === 0;
+    drift.findings.changed.length === 0 &&
+    capabilityDriftEmpty(drift.capabilities);
   return { exact, lock, report, drift };
 }

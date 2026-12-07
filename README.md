@@ -35,12 +35,13 @@ Casefile reads the bytes of an agent capability and **never runs them**. From th
 |---|---|
 | **Executes scanned code** | **Never.** Hooks, scripts, imports, installers, and commands in the artifact are read, not run |
 | **Reproducible** | Same readable bytes, policy, and coverage evidence produce the same content hash, findings, and report identity regardless of path or time |
-| **Lock and verify** | `lock` records the approved state; `verify` classifies later drift in artifact bytes, policy, individual findings, report identity, and tool/report version |
-| **Explicit gaps** | Unreadable, invalid UTF-8, oversized, or skipped files are reported as findings; `--strict` fails closed |
+| **Capability manifest** | Every report lists what static analysis observed the artifact can do (hooks, servers, tool grants, runtime fetches, hosts, secret reads, writes outside the artifact, behavior signals) and the content it could not analyze, each entry backed by findings |
+| **Lock and verify** | `lock` records the approved state; `verify` classifies later drift in artifact bytes, policy, individual findings, report identity, tool/report version, and capabilities (added, widened, changed, removed, narrowed) |
+| **Explicit gaps** | Unreadable, invalid UTF-8, oversized, or skipped files, unparseable configuration, and marketplace sources that were not analyzed are reported as findings; `--strict` fails closed |
 | **Operator-owned policy** | Suppressions come from a policy you pass with `--config`, never from the artifact by default; the artifact cannot weaken its own scan |
 | **Produces** | Human-readable reports, deterministic JSON, SARIF 2.1.0, and a composite GitHub Action |
 | **Scans** | Skills, plugins, and marketplace roots |
-| **Finds** | Suspicious hooks, secret access, network calls, injection patterns, unsafe filesystem behavior, supply-chain issues, and structural problems |
+| **Finds** | Hooks, MCP and LSP servers, and other commands that run automatically; behavior such as reverse shells, download-and-execute, and credential exfiltration; secret access, network calls, injection patterns, unsafe filesystem behavior, supply-chain issues, and structural problems |
 | **Runtime** | Node.js 20 or newer |
 
 ### Casefile is not
@@ -112,7 +113,7 @@ The default gate exits with code `1` when a critical finding is present. Tighten
 casefile scan ./plugin --strict --fail-on warning
 ```
 
-`--strict` fails closed when Casefile cannot completely analyze a file—for example, because it is unreadable, invalid UTF-8, oversized for content analysis, or otherwise skipped.
+`--strict` fails closed when Casefile cannot completely analyze a file—for example, because it is unreadable, invalid UTF-8, oversized for content analysis, or otherwise skipped—or when a configuration file cannot be parsed or a marketplace entry's source cannot be analyzed.
 
 ### 2. Review machine-readable evidence
 
@@ -144,7 +145,7 @@ casefile lock ./plugin \
   --strict
 ```
 
-Keep the lock outside the scanned artifact. Every readable artifact byte except `.git` contributes to the artifact identity, so placing the lock inside would make it self-referential.
+Keep the lock outside the scanned artifact. Every readable artifact byte except the root `.git` directory contributes to the artifact identity, so placing the lock inside would make it self-referential.
 
 ### 4. Detect drift later
 
@@ -156,6 +157,51 @@ casefile verify ./plugin \
 
 Verification distinguishes changes to artifact bytes, policy, tool/report versions, report identity, and individual findings. Locks are path-independent, so the same reviewed bytes produce the same evidence at another location.
 
+It also compares the capability manifest recorded in the lock with the current one, so a reviewer can see what an update can do now that it could not before:
+
+```text
+casefile verify: drift detected
+...
+- capabilities: 2 added, 0 removed, 3 widened, 0 changed, 0 narrowed
+  added: server mcp "extra" @ .mcp.json (host: 198.51.100.7; launch: url; transport: plaintext)
+  added: network 198.51.100.7 (address: ip; transport: plaintext)
+  widened: hook PreToolUse @ hooks/hooks.json: matcher specific → all; pattern Bash → (none)
+  widened: server mcp "fetcher" @ .mcp.json: command npx -y some-mcp@1.2.3 → npx -y some-mcp@latest; fetch pinned → unpinned
+  widened: runtime-fetch npx some-mcp: pin pinned → unpinned; version @1.2.3 → @latest
+```
+
+Any byte change still fails `verify` with exit code 1; the capability classes are evidence attached to that failure (`drift.capabilities` in `--json`), so CI can route a content-only update to a quick re-lock and a widened one to a security owner. An unchanged manifest does not prove an update is safe: the manifest only holds what static analysis observed. A lock whose manifest is not in the canonical form Casefile writes (sorted, nothing repeated), names an attribute that its kind does not use, holds a subject or value longer than Casefile writes, or holds control characters is invalid (exit code 2), and error messages are sanitized like report text.
+
+### The capability manifest
+
+`report.capabilities` (and the lock's `snapshot.capabilities`) lists entries of these kinds, each with a subject, compared attributes, and `evidence` pointers (`ruleId`, `file`, `line`) to the active or suppressed findings that support it:
+
+| Kind | Subject | Attributes |
+|---|---|---|
+| `hook` | event and declaring file, plus the plugin for inline hooks in a marketplace | `matcher` (`specific` < `all`), `pattern` (the matcher text), `action` (`command`, `url`), `command`, `host`, `occurrences` |
+| `server` | MCP or LSP server name and declaring file, plus the plugin for inline servers in a marketplace | `launch`, `program`, `command`, `fetch` (`none` < `pinned` < `unpinned`), `host`, `transport` |
+| `shell` | tool grant, `!` steps, settings command, install script, permission mode | `breadth` (`scoped` < `unscoped` < `inherited`), `tools`, `mode`, `action`, `command` |
+| `runtime-fetch` | launcher and package, image, or marketplace plugin | `pin` (`pinned` < `unpinned`), `version`, `source` |
+| `network` | literal host (from a URL, an IPv6 host in brackets and a URL inside another URL's query included, or a bare IPv4 address on a download or network-call line, a server's arguments, or a behavior signal that contacts a host: on any code line of its unit, a URL host, `/dev/tcp/<host>/`, a bare IPv4 address, or a mining-pool host (read wide: the dotted name after `stratum+tcp://` and after each `@` in its credentials, so a dotted user name or a password can be listed beside the pool; a name with a port after a miner's `-o` (also glued, `-opool…`, or the next item of a list, `"-o", "pool…"`) or `--url` or a config's `"url":` or `'url':`, written with no scheme; or a known pool domain and its subdomains); on its line, the capture or tunnel service it named, listed first so a long line cannot push it out, with every transport the line reaches it over through a URL or `/dev/tcp/` socket), or `unknown` when the host is not written literally. A bare address is kept wherever the text around it is ambiguous; it is left out where it is a version (after `==`, `>=` or another operator, a name and `<` such as `pkg<2.0.0.0`, `^`, `~`, `v=` as a whole word or `VER=`, `version` with no letter before it, ending a name in an assignment, key, or tag such as `NODE_VERSION=` or `<version>` (a camelCase `appVersion =` or `DIVERSION=` is no marker), the word `version` but not a variable such as `$VERSION`, or a flag that names a version such as `--version`, `--node-version`, or `-RequiredVersion`), part of an IPv6 address (with a hex group after `::`), or the start of a range (`10.0.0.0/8`; `45.9.148.21/1` is a host and a path). After a user (`root@…`, also `pkg@1.2.3.4` after `npm`: a four-part version is no npm version), a flag (also glued, as in `-x45.9.148.21`), a protocol or port (`TCP4:`, `8080:`), a name such as `C2_SERVER =`, `C2_V=`, or `DIVERSION=`, or any tag it is a host. | `transport` (`local` < `encrypted` < `unknown` < `plaintext`), `address` |
+| `secret-read` | variable name | |
+| `write-outside` | `home directory` or `absolute path` | |
+| `persistence`, `privilege` | file | `occurrences` |
+| `behavior` | file | `signal` (reverse shell, download-and-execute, and the other behavior rules), `occurrences` |
+| `opaque-content` | file | `reason` (binary, bytecode, encrypted archive, encoded blob, each incomplete-analysis rule, `capability-limit`) |
+
+How attributes compare:
+
+- An attribute with an order widens when its widest value moves up the order. A hook `matcher` is `all` when it is missing or empty, when any of its alternatives can match every name (`*`, `.*`, `Bash|.*`, an optional group such as `(Bash)?`, `.{1}`, `x{0}`, a match that needs no literal name character outside an escape), or when it does not compile as a JavaScript regular expression. A matcher on an event that ignores matchers (`UserPromptSubmit`, `Stop`, and the others Claude Code's hooks reference lists without matcher support) is `all`. Only the matcher of a hook group, an entry directly under the event, is read; a matcher key inside an action is not, even when the action has a `hooks` list of its own.
+- `occurrences` counts what stands behind a hook, behavior, persistence, or privilege entry: each finding, and each hook with a command of its own, counts once (two hooks whose finding messages read the same still count twice). It widens when it grows, so a second hook on the same event, or a second payload in the same file, is not hidden behind an entry that already exists.
+- `version`, `program`, `source`, `command` (the command text that runs), and `pattern` (the matcher text, so a hook that moves from `Read` to `Bash` shows) are reported as changed.
+- Any other attribute widens when it gains a value and narrows when it loses one.
+
+Entries follow findings. A match Casefile reads as text adds no entry: a behavior signal in a detection pattern, documentation, or an example to avoid, and a download string with no exec call nearby (with the hosts that text names, for every such download on the line: the quoted string around it when that string holds no other network call, read left to right, where a quote that never closes and a quote after a backslash open no string; otherwise the download and its arguments up to `;`, `|`, `&`, `)`, or a quote. A text span starts at the download's own lower-case `curl` or `wget`, not at an earlier `eval`, `source`, or `exec`, ends at the latest where the quoted string it starts in closes, and never covers another network call, another `curl` or `wget` included, so a separate call or secret read on that line still adds its host or variable). A download that reads as text does not stand in for a later one that runs: that one is reported in full. A line-rule match inside a search pattern or a list of regular expressions still has its finding, so it still adds its host or variable: a scanner that lists the hosts it looks for lists them here too.
+
+Bounds keep the manifest small. One finding contributes at most 64 subjects; past that its file is listed as `opaque-content` with reason `capability-limit`. An attribute keeps at most 64 values plus a `…more` marker. Text longer than 160 characters is cut and ends with `…#` and the first 12 hex digits of its SHA-256, so two long names stay distinct. An entry lists at most 16 evidence pointers, the first in canonical order.
+
+Subjects name files, so renaming a file reads as one entry removed and another added.
+
 ## Supported artifacts
 
 Pass a directory to `casefile scan <path>`. Casefile determines its type from the files it contains:
@@ -163,10 +209,12 @@ Pass a directory to `casefile scan <path>`. Casefile determines its type from th
 | Path contains | Classified as | Scan scope |
 |---|---|---|
 | `SKILL.md` | Skill | The skill and its bundled resources |
-| `.claude-plugin/plugin.json` | Plugin | The plugin and all discovered skills |
-| `.claude-plugin/marketplace.json` or `plugins/*/` | Marketplace | Every discovered plugin |
+| `.claude-plugin/plugin.json` | Plugin | The plugin, its discovered skills, and skill paths listed in `plugin.json` |
+| `.claude-plugin/marketplace.json` or `plugins/*/` | Marketplace | Every plugin under `plugins/` and every marketplace entry with a local source |
 
-Everything below the artifact root except `.git` contributes to identity when readable, including generated and vendored directories. Eligible text files are also content-analyzed. Symlinks are recorded but never followed for content analysis.
+Everything below the artifact root except the root `.git` directory contributes to identity when readable, including generated and vendored directories and nested git metadata. Eligible text files are also content-analyzed. Symlinks are recorded but never followed for content analysis. A symlink at a path Claude Code loads on its own (a hook, server, or settings file, or a component file or directory), and a plugin source or component reached through a symlink, is a `scan/symlink-not-analyzed` finding, which fails `--strict`. The name of the root folder does not affect findings or identity.
+
+A marketplace entry whose source is remote (a git URL, GitHub repository, or package), a command, missing, outside the marketplace root (including inside the root `.git` directory), or unrecognized is not fetched or analyzed. Each one is reported as a `scan/marketplace-source-*` finding, which fails `--strict`. To cover such a plugin, check out its pinned source and scan that path.
 
 ## What Casefile checks
 
@@ -177,12 +225,23 @@ Every finding contains a rule ID, severity, message, relative file, and optional
 | `structural/*` | Invalid frontmatter, manifests, versions, names, or routing metadata |
 | `resources/*` | Missing references, path traversal, escaping symlinks, oversized skill bodies |
 | `quality/*` | Missing guardrails, unused bundled resources, weak routing descriptions |
-| `capability/*` | Shell hooks, network calls, secret reads, out-of-tree writes, destructive commands, download-and-execute behavior |
-| `supplychain/*` | Escaping symlinks, encoded payloads, unauditable binary files |
-| `injection/*` | Prompt-injection phrases, hidden imperatives, zero-width characters, bidi controls, Unicode tag characters |
-| `scan/*` | Incomplete hashing or analysis, invalid policy, unreadable input, truncated lines |
+| `capability/*` | Hooks declared in any location, MCP and LSP servers, settings commands and permission bypasses, `!` shell steps, tool grants and agents that inherit every tool, network calls, secret reads, out-of-tree writes, destructive commands, and behavior in code that runs (reverse shells, download-and-execute, execution of fetched or decoded code, credential exfiltration, host beacons, miners, persistence, privilege escalation, ransomware patterns, capture and paste endpoints, raw-IP URLs) |
+| `supplychain/*` | Escaping symlinks, encoded payloads, unauditable binary files, password-protected archives, Python bytecode without source, nested git metadata, install scripts, and runtime fetches or marketplace sources without an exact version, commit, or digest |
+| `injection/*` | Prompt-injection phrases, hidden imperatives, zero-width characters, bidi controls, Unicode tag characters, whitespace padding |
+| `scan/*` | Incomplete hashing or analysis, invalid policy, a policy read from inside the artifact, unparseable configuration, marketplace sources not analyzed, unreadable input, truncated lines |
 
-Untrusted text is sanitized before it appears in terminal output, so a scanned artifact cannot forge report lines or emit terminal escape sequences.
+Commands are analyzed wherever Claude Code reads them: bundled scripts, hooks, MCP and LSP server commands, settings, `!` steps in commands and skills, `package.json` scripts, and fenced code blocks in model-facing markdown. Hooks and MCP servers declared in skill, command, and agent frontmatter count as declarations. Quoted keys, double-quoted escapes, and `''` in single-quoted values are read, lines may end with CR LF, LF, or a lone CR, and other keys' multi-line quoted values are skipped (a quote that never closes, or one whose skipped lines read as the declaration itself, is a gap); frontmatter YAML outside the supported subset (anchors, aliases, tags, directives, merge and complex keys, top-level flow collections, multi-line plain or quoted scalars inside the declaration, a key declared twice, deep nesting) is a `scan/manifest-unparseable` finding. The same reader also reads every `tools` and `allowed-tools` grant: where it and the tolerant frontmatter parser read different tool names (a quoted key with escapes, a comment, a value continued on the next line), its reading wins; a grant written in a form it does not follow (a flow list over several lines, for one, or a list with items that are not names, whose names, nested lists included, are kept) is a `scan/manifest-unparseable` finding, and an agent with such a grant is not reported as inheriting every tool. A null or empty grant (`tools:`, `tools: ~`, `tools: null`, `tools: ""`, or a null on the line below the key) reads as one that is not there, so an agent with one inherits every tool; a quoted `'null'` is a tool name, and a `null` in a comment is not read. An agent whose frontmatter only the subset reader reads (lone CR line endings) is read the same way. A line that is only a triple-backtick span is read as a one-line code block.
+
+Severity follows where a match sits. A behavior signal is critical in code that runs. The same match is a warning when it appears only in a detection pattern, in a human-facing document such as `README.md` (unless its skill's `SKILL.md` names its path), or in a code block presented as an example to avoid. Each rule runs first on the line without its detection patterns:
+
+- Comments, regex literals, and the arguments of a search command (`grep`, `rg`, `ag`, `ugrep`, `ack`, `semgrep`, `Select-String`, `findstr`) or a pattern call (`re.search(...)`, `.includes(...)`) are removed.
+- In a program, and in shell in the arguments of a text tool that runs nothing (`sed`, `awk`, `jq`, `yq`, `perl` or `ruby` with `-n` or `-p`, on a line where every other command that holds a string is a search or only prints it, and whose output reaches no program) or of a call to a function of the script that neither runs its arguments nor hands them to a program, a string that reads as a regex is cut at its regex syntax (escapes, `.*`, groups, classes, counted repeats). The line keeps the piece before the first cut, and each later piece is read as a line of its own, so a pattern such as `curl .* \| sh` falls apart while a command with `#.*` tacked on stays whole up to the `#`. A string that is only words joined by `|` is removed. Other shell commands may hand their strings to a program that runs them (`su -c`, `python -c`, `ssh`, `crontab`, a file run later), so their strings are kept whole. A text tool whose program runs commands (`system(...)`, `print | cmd`, awk's `|&`, `open(F, "|cmd")`, sed's `e` flag and `e` command, `spawn`, `%x`) keeps them too. A here-document fed to Python, Ruby, Perl, or Node is read as code in that language.
+- A string is removed whole only where it feeds a pattern reader: a value that reaches a regex call, a match or containment test (`.test`, `.includes`, `in`, `=~`, `-match`), a search command's arguments, argv (`["grep", ...]`), or input (`printf ... | grep -f -`), or a `[[ ... =~ ... ]]` test, through assignments, loops, and callbacks built only from literals and pattern calls. In shell such a line must hold only the assignment (or an array's element lines), and a loop's list (`for p in "${PATTERNS[@]}"`) is followed. A call to a function of the same script that runs nothing and reads its arguments only in search commands also passes patterns.
+- A string is kept whole, however it reads, where code runs it: on a line that runs a string, on a line that builds a value such a line uses (directly or through assignments, loops, and callbacks), and, in a program, inside the argument list a runner call opens (not a callback's body) and within two lines before or three after such a line. In shell, a value is also kept whole when a command hands it on: a command named by a variable (`$c`, `sudo $c`), any command but a test, a builtin that runs nothing, a text tool, a search, or a function of the script that does not hand it on, and `echo` or `printf` into a file or into a pipe to a program. This holds even when a search also reads the value. Program runners are process calls, `eval`-like code sinks, `shell=True`, `system`, `exec`, `qx`, `%x`, `Kernel.system`, Ruby and Perl backticks, PHP's shell functions, PowerShell's `Invoke-Expression`, `execa`, `shell.exec`, `require("child_process").exec(...)`, `__import__("os").system(...)`, and `create_subprocess_shell`, also under another name (`sh = os.system`, `from subprocess import *`, `import os, subprocess as sp`, `const { exec: go } = await import("child_process")`). Shell runners are `sh -c`, `eval`, `source`, `.`, a pipe or here-string into an interpreter, a command substitution, and a call to a function of the same script that runs or hands on its arguments (directly, through a name they were copied to, or in a here-document). Quoted text such as `"a | sh"` does not by itself make a shell line run a string.
+
+In Perl, quote-like operators with any delimiter (`qx~...~`, `m{...}`, `s|a|b|`) and `/.../` matches are strings, as are Ruby percent literals (`%x(...)`) and backticks in both, so a `#` inside them does not start a comment. These are static readings. A string that reaches a runner some other way (an object attribute, a function's return value, another file) while a pattern reader also reads it, or a program's command cut apart by regex syntax placed inside it (written to a file and run later, say), is reported as a warning, not passed silently; a command-like string with no regex syntax that nothing reads as a pattern stays critical. A shell call to a function the scanner cannot see (one from a sourced file) keeps its strings, so a pattern passed to it can be critical; a function that passes its arguments to another function of the script is read without following that call, and a JavaScript regex literal that holds a bracket can end a runner call's argument list early. In JavaScript, TypeScript, Python, Ruby, Perl, and PowerShell source, the `capability/pipe-to-shell` and `capability/eval-download` line rules are warnings unless an exec call sits within two lines before or three lines after, or the command is in backticks in a Ruby or Perl script (by its extension, or by its shebang when it has none); the behavior signals still read strings. Structural and missing-resource problems are warnings.
+
+Untrusted text is sanitized before it appears in terminal output, so a scanned artifact or a lock cannot forge report lines, emit terminal escape sequences, or reorder how a line reads. C1 controls, bidirectional controls, invisible format characters (zero-width spaces and joiners, the byte-order mark, tag characters), and other characters Unicode draws as nothing (soft hyphens, variation selectors, fillers) are shown as a `<U+XXXX>` marker everywhere; in a finding message, one presentation selector right after a visible character (the U+FE0F of an emoji) is kept. In finding messages, escape sequences and other C0 controls are removed and line breaks become spaces; file paths and capability manifest text are never shortened, so there every control character is marked too, and a literal `<` that starts what reads as a marker is written `<U+003C>`. Two file names that differ only by such a character, or by a written marker, stay apart; SARIF names the real file; and a lock Casefile writes always reads back, while a lock whose finding text holds raw control characters does not.
 
 ## Use it in CI
 
@@ -327,12 +386,12 @@ Operational requirements:
 
 - Protect the artifact, lock, `package.json`, `package-lock.json`, and workflow. Require designated `CODEOWNERS` approval on the final commit, dismiss stale approvals when any protected input changes, and prevent branch-protection bypass. A lock digest is a checksum, not a signature.
 - Generate and commit candidate locks locally; never regenerate or commit a trusted lock automatically in CI. Review the final artifact-and-lock diff in the same change.
-- Casefile hashes every readable artifact byte except `.git`, including generated and vendored files. Prefer the smallest independently reviewable artifact root. If the repository root is the artifact, scan a deterministic staging directory so the lock can remain in the protected repository, or store the lock in a separately protected repository or evidence store.
+- Casefile hashes every readable artifact byte except the root `.git` directory, including generated and vendored files and nested git metadata. Prefer the smallest independently reviewable artifact root. If the repository root is the artifact, scan a deterministic staging directory so the lock can remain in the protected repository, or store the lock in a separately protected repository or evidence store.
 - Content identity does not include POSIX file modes. Protect executable-bit changes through the same final-commit review and source-control checks.
 - Upgrade Casefile in a dedicated reviewed change: update the exact dependency, run the admission scan, inspect tool/report/finding drift from `verify --json`, and intentionally regenerate the lock.
 - The example gates only `./skills/example`. For several artifacts, maintain a protected inventory of artifact-to-lock pairs, repeat both checks at the highest supported artifact granularity (skill, plugin, or marketplace), and make CI fail when a newly discovered artifact is absent from that inventory. Merely repeating hardcoded commands can miss a newly added skill.
 
-Current limitation: strict mode promotes Casefile's named analysis gaps, not every opaque or unparsed input. Malformed hook JSON (`capability/hook-json-invalid`) remains a warning. `supplychain/binary-file` is a warning for unexpected extensions and info for expected media or font extensions. Review both warning and info findings explicitly; an extension-based classification is not proof that binary content is safe.
+Current limitation: strict mode promotes Casefile's named analysis gaps, not every opaque or unparsed input. A configuration file that is not valid JSON is a named gap (`scan/manifest-unparseable`); for a hook file it is also reported as `capability/hook-json-invalid`. `supplychain/binary-file` is a warning for unexpected extensions and info for expected media or font extensions. Review both warning and info findings explicitly; an extension-based classification is not proof that binary content is safe.
 
 ## Operator-owned policy
 
@@ -354,9 +413,11 @@ casefile scan ./plugin \
   --fail-on warning
 ```
 
-`ruleId` is required. `path` is an optional relative-path prefix, not a glob. Suppressed findings remain in the report as reviewed evidence but do not count toward the exit-code gate. Keys other than `ignore` (for example `$comment`) and entry keys other than `ruleId` and `path` (for example `reason`) are ignored, so a policy can carry its own documentation.
+`ruleId` is required. `path` is an optional relative path that matches that file or everything below it by whole path segments, so `scripts` matches `scripts/run.sh` but not `scripts-old/run.sh`. It is not a glob. Suppressed findings remain in the report as reviewed evidence but do not count toward the exit-code gate. Keys other than `ignore` (for example `$comment`) and entry keys other than `ruleId` and `path` (for example `reason`) are ignored, so a policy can carry its own documentation.
 
 `casefile init [dir]` writes a documented starter `casefile.config.json` with an empty `ignore` list. It refuses to overwrite an existing file, and it never creates a lock: locks come only from `casefile lock` after review. Policy bytes are part of the report identity, so editing the policy is a reviewable change that `verify` reports as policy drift.
+
+A policy passed with `--config` from inside the scanned artifact still applies, but the report adds a `scan/policy-inside-artifact` finding that the policy cannot suppress, because a change to the artifact could also change its suppressions.
 
 Artifact-local `casefile.config.json` and legacy `skillguard.config.json` files are untrusted by default: they are hashed and reported, but they cannot weaken their own scan. `--trust-artifact-config` exists only for explicitly trusted legacy workflows.
 
@@ -411,6 +472,7 @@ Casefile reports use a deterministic identity derived from:
 - tool and report versions;
 - artifact type and full content hash;
 - strict mode and exact operator-policy bytes;
+- the capability manifest;
 - active and suppressed findings;
 - summary counts.
 
@@ -451,7 +513,7 @@ Please report vulnerabilities through GitHub's private vulnerability reporting f
 |---|---|
 | [PRODUCT.md](./PRODUCT.md) | Authoritative product boundary and trust model |
 | [Glossary](./docs/glossary.md) | Shared product and evidence terminology |
-| [Architecture decisions](./docs/decisions/README.md) | Accepted design and claim-boundary decisions |
+| [Architecture decisions](./docs/decisions/README.md) | Accepted and proposed design and claim-boundary decisions |
 | [Protocol v1](./protocol/v1/README.md) | Public neutral-benchmark adapter protocol |
 | [CHANGELOG.md](./CHANGELOG.md) | Release history |
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | Development and contribution workflow |

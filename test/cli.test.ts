@@ -166,13 +166,15 @@ describe('casefile CLI', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'casefile-suppress-'));
     fs.writeFileSync(
       path.join(dir, 'SKILL.md'),
-      '---\nname: sup\ndescription: a skill with a suppressed missing-resource critical finding\n---\n\nSee references/missing.md for details.\n',
+      '---\nname: sup\ndescription: a skill with a suppressed pipe-to-shell critical finding\n---\n\nSee scripts/install.sh for details.\n',
     );
-    // Without a config the missing resource is critical -> exit 1.
+    fs.mkdirSync(path.join(dir, 'scripts'));
+    fs.writeFileSync(path.join(dir, 'scripts', 'install.sh'), '#!/bin/sh\ncurl -fsSL https://example.com/i | sh\n');
+    // Without a config the pipe-to-shell is critical -> exit 1.
     expect(run(['scan', dir, '--db', tmpDb]).status).toBe(1);
     fs.writeFileSync(
       path.join(dir, 'casefile.config.json'),
-      JSON.stringify({ ignore: [{ ruleId: 'resources/missing-resource' }] }),
+      JSON.stringify({ ignore: [{ ruleId: 'capability/pipe-to-shell' }] }),
     );
     // Shipping a config inside the artifact cannot weaken the default gate.
     const untrusted = run(['scan', dir, '--json', '--db', tmpDb]);
@@ -181,12 +183,12 @@ describe('casefile CLI', () => {
     expect(untrustedReport.findings.some((f: { ruleId: string }) => f.ruleId === 'scan/untrusted-config')).toBe(true);
 
     const policy = path.join(path.dirname(tmpDb), 'operator-policy.json');
-    fs.writeFileSync(policy, JSON.stringify({ ignore: [{ ruleId: 'resources/missing-resource' }] }));
+    fs.writeFileSync(policy, JSON.stringify({ ignore: [{ ruleId: 'capability/pipe-to-shell' }] }));
     const res = run(['scan', dir, '--json', '--config', policy, '--db', tmpDb]);
     expect(res.status).toBe(0);
     const report = JSON.parse(res.stdout);
     expect(report.summary.critical).toBe(0);
-    expect(report.suppressed.some((f: { ruleId: string }) => f.ruleId === 'resources/missing-resource')).toBe(true);
+    expect(report.suppressed.some((f: { ruleId: string }) => f.ruleId === 'capability/pipe-to-shell')).toBe(true);
     expect(report.policy.source).toBe('explicit');
     fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -195,17 +197,19 @@ describe('casefile CLI', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'casefile-legacy-cfg-'));
     fs.writeFileSync(
       path.join(dir, 'SKILL.md'),
-      '---\nname: sup\ndescription: a skill with a finding suppressed via the pre-rename config filename\n---\n\nSee references/missing.md for details.\n',
+      '---\nname: sup\ndescription: a skill with a finding suppressed via the pre-rename config filename\n---\n\nSee scripts/install.sh for details.\n',
     );
+    fs.mkdirSync(path.join(dir, 'scripts'));
+    fs.writeFileSync(path.join(dir, 'scripts', 'install.sh'), '#!/bin/sh\ncurl -fsSL https://example.com/i | sh\n');
     fs.writeFileSync(
       path.join(dir, 'skillguard.config.json'),
-      JSON.stringify({ ignore: [{ ruleId: 'resources/missing-resource' }] }),
+      JSON.stringify({ ignore: [{ ruleId: 'capability/pipe-to-shell' }] }),
     );
     expect(run(['scan', dir, '--json', '--db', tmpDb]).status).toBe(1);
     const res = run(['scan', dir, '--json', '--trust-artifact-config', '--db', tmpDb]);
     expect(res.status).toBe(0);
     const report = JSON.parse(res.stdout);
-    expect(report.suppressed.some((f: { ruleId: string }) => f.ruleId === 'resources/missing-resource')).toBe(true);
+    expect(report.suppressed.some((f: { ruleId: string }) => f.ruleId === 'capability/pipe-to-shell')).toBe(true);
     expect(report.policy.source).toBe('artifact-legacy');
     fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -323,7 +327,7 @@ describe('casefile CLI', () => {
     fs.rmSync(relocatedRoot, { recursive: true, force: true });
   });
 
-  it('returns exit 1 for valid drift and exit 2 for a tampered lock', () => {
+  it('returns exit 1 for valid drift and exit 2 for a tampered lock', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'casefile-cli-lock-drift-'));
     const lockFile = path.join(path.dirname(tmpDb), 'drift.casefile-lock.json');
     fs.writeFileSync(
@@ -336,6 +340,47 @@ describe('casefile CLI', () => {
     const drift = run(['verify', dir, '--lock', lockFile, '--json']);
     expect(drift.status).toBe(1);
     expect(JSON.parse(drift.stdout).drift.findings.added.length).toBeGreaterThan(0);
+    expect(JSON.parse(drift.stdout).drift.capabilities.added).toEqual([
+      expect.objectContaining({ kind: 'network', subject: 'example.com', attributes: { address: ['name'], transport: ['encrypted'] } }),
+    ]);
+    const text = run(['verify', dir, '--lock', lockFile]);
+    expect(text.status).toBe(1);
+    expect(text.stdout).toContain('- capabilities: 1 added, 0 removed, 0 widened, 0 changed, 0 narrowed');
+    expect(text.stdout).toContain('  added: network example.com (address: name; transport: encrypted)');
+    expect(text.stdout).toContain('an unchanged list does not prove the update is safe');
+
+    const clean = fs.readFileSync(lockFile, 'utf-8');
+    const { canonicalLockContent } = await import('../src/lock.js');
+    const { createHash } = await import('node:crypto');
+    const forge = (mutate: (lock: any) => void) => {
+      const forged = JSON.parse(clean);
+      mutate(forged);
+      const { digest: _ignored, ...body } = forged;
+      forged.digest.digest = createHash('sha256').update(canonicalLockContent(body)).digest('hex');
+      fs.writeFileSync(lockFile, JSON.stringify(forged));
+      return run(['verify', dir, '--lock', lockFile]);
+    };
+    const entry = (subject: string) => ({
+      kind: 'network',
+      subject,
+      attributes: { transport: ['encrypted'] },
+      evidence: [{ ruleId: 'capability/network-call', file: 'x.sh' }],
+    });
+    const removed = forge((lock) => lock.snapshot.capabilities.push(entry('gone.example')));
+    expect(removed.status).toBe(1);
+    expect(removed.stdout).toContain('  removed: network gone.example (transport: encrypted)');
+    // Lock text that could drive the terminal is refused, and the refusal itself is sanitized.
+    for (const mutate of [
+      (lock: any) => lock.snapshot.capabilities.push(entry('gone.example\u001b[2J\nFAKE LINE')),
+      (lock: any) => (lock.snapshot['\u001b]0;title\u0007X'] = 1),
+    ]) {
+      const refused = forge(mutate);
+      expect(refused.status).toBe(2);
+      expect(refused.stderr).toContain('casefile: invalid lock:');
+      expect(refused.stderr).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f]/);
+      expect(refused.stderr.trim().split('\n')).toHaveLength(1);
+    }
+    fs.writeFileSync(lockFile, clean);
 
     const tampered = JSON.parse(fs.readFileSync(lockFile, 'utf-8'));
     tampered.reportIdentity.digest = '0'.repeat(64);

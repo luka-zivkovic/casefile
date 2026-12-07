@@ -1,5 +1,7 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { isIgnored, loadConfig } from './config.js';
-import { discover } from './discover.js';
+import { discover, isWithin } from './discover.js';
 import { contentHashResult } from './hash.js';
 import { buildReport } from './report.js';
 import type { Finding, Report } from './types.js';
@@ -11,13 +13,30 @@ import { qualityCheck } from './checks/quality.js';
 import { resourceCheck } from './checks/resources.js';
 import { structuralCheck } from './checks/structural.js';
 import { supplyChainCheck } from './checks/supplychain.js';
+import { surfacesCheck } from './checks/surfaces.js';
+import { threatsCheck } from './checks/threats.js';
 
-const CHECKS = [structuralCheck, resourceCheck, qualityCheck, capabilityCheck, supplyChainCheck, injectionCheck];
+const CHECKS = [
+  structuralCheck,
+  resourceCheck,
+  qualityCheck,
+  capabilityCheck,
+  surfacesCheck,
+  supplyChainCheck,
+  injectionCheck,
+  threatsCheck,
+];
 
 export const INCOMPLETE_ANALYSIS_RULES = new Set([
+  'scan/component-outside',
   'scan/config-invalid',
   'scan/file-too-large',
   'scan/line-truncated',
+  'scan/manifest-unparseable',
+  'scan/marketplace-source-missing',
+  'scan/marketplace-source-outside',
+  'scan/marketplace-source-remote',
+  'scan/marketplace-source-unrecognized',
   'scan/symlink-not-analyzed',
   'scan/invalid-utf8',
   'scan/identity-incomplete',
@@ -35,6 +54,40 @@ export interface ScanOptions {
 }
 
 /**
+ * The policy's path relative to the artifact root when the artifact controls
+ * it: the file lies inside the artifact, or the path to it passes through the
+ * artifact (a symlink there decides which file is read).
+ */
+function policyPathInside(root: string, configPath: string | undefined): string | undefined {
+  if (configPath === undefined) return undefined;
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(root);
+  } catch {
+    return undefined;
+  }
+  const given = path.resolve(configPath);
+  let realDir: string;
+  let realPolicy: string | undefined;
+  try {
+    realDir = fs.realpathSync(path.dirname(given));
+  } catch {
+    return undefined;
+  }
+  try {
+    realPolicy = fs.realpathSync(given);
+  } catch {
+    realPolicy = undefined;
+  }
+  // The path as given, with its directory resolved but not the file itself.
+  const asGiven = path.join(realDir, path.basename(given));
+  const lexicalRoot = path.resolve(root);
+  if (isWithin(lexicalRoot, given) && given !== lexicalRoot) return path.relative(lexicalRoot, given).split(path.sep).join('/');
+  const inside = [asGiven, realPolicy].find((p) => p !== undefined && isWithin(realRoot, p) && p !== realRoot);
+  return inside === undefined ? undefined : path.relative(realRoot, inside).split(path.sep).join('/');
+}
+
+/**
  * Statically scan a skill dir, plugin dir, or marketplace root.
  * Throws DiscoveryError when the path cannot be classified.
  */
@@ -48,6 +101,7 @@ export function scanArtifact(inputPath: string, options: ScanOptions = {}): Repo
     skills: discovered.skills,
     plugins: discovered.plugins,
     files: walked.files,
+    ...(discovered.marketplace === undefined ? {} : { marketplace: discovered.marketplace }),
   };
   const findings = CHECKS.flatMap((check) => check(ctx));
   for (const gap of walked.gaps.filter((gap) => gap.kind === 'directory')) {
@@ -98,6 +152,19 @@ export function scanArtifact(inputPath: string, options: ScanOptions = {}): Repo
   const active: Finding[] = [];
   const suppressed: Finding[] = [];
   for (const f of findings) (isIgnored(f, config) ? suppressed : active).push(f);
+
+  // Added after suppression so the policy cannot hide its own location.
+  const policyInside = config.source === 'explicit' ? policyPathInside(discovered.root, options.configPath) : undefined;
+  if (policyInside !== undefined) {
+    active.push(
+      finding(
+        'scan/policy-inside-artifact',
+        'info',
+        'the operator policy is read from inside the scanned artifact, so a change to the artifact can also change its own suppressions; keep the policy outside the artifact or review it separately (for example with CODEOWNERS)',
+        policyInside,
+      ),
+    );
+  }
 
   if (options.strict) {
     const seen = new Set<string>();

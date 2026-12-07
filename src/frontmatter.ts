@@ -32,6 +32,11 @@ function stripQuotes(value: string): string {
   return value.replace(/^['"]+|['"]+$/g, '');
 }
 
+function unquoteKey(key: string): string {
+  const quote = key[0];
+  return key.length >= 2 && (quote === '"' || quote === "'") && key[key.length - 1] === quote ? key.slice(1, -1) : key;
+}
+
 export function parseFrontmatter(text: string): ParsedSkill {
   const lines = text.split(/\r?\n/);
   if (lines.length === 0 || lines[0].trim() !== '---') {
@@ -65,7 +70,8 @@ export function parseFrontmatter(text: string): ParsedSkill {
     const m = /^(\S[^:]*?):(.*)$/.exec(line);
     if (m && !/^\s/.test(line)) {
       // A top-level key.
-      const key = m[1].trim();
+      // YAML allows a quoted key: `"tools": Bash` sets `tools`.
+      const key = unquoteKey(m[1].trim());
       const val = m[2].trim();
       inList = false;
       if (BLOCK_SCALAR.has(val)) {

@@ -167,7 +167,7 @@ export function renderStarterConfig(): string {
       '  casefile lock <artifact> --config casefile.config.json --strict --out <outside-artifact>/name.casefile-lock.json',
       '  casefile verify <artifact> --config casefile.config.json --strict --lock <outside-artifact>/name.casefile-lock.json',
       'A copy of this file inside the artifact is untrusted by default; only the file passed with --config suppresses findings.',
-      'Each "ignore" entry needs "ruleId" (for example "capability/network-call") and may set "path", a relative-path prefix under the artifact root (not a glob), and "reason", which Casefile ignores but reviewers read.',
+      'Each "ignore" entry needs "ruleId" (for example "capability/network-call") and may set "path", a relative path under the artifact root that matches that file or everything below it (not a glob), and "reason", which Casefile ignores but reviewers read.',
       'Suppressed findings stay in the report as reviewed evidence; they only stop counting toward the --fail-on gate.',
       'The exact bytes of this file enter the report identity, so any edit is policy drift that `casefile verify` reports.',
       'Keys other than "ignore", including this "$comment", are ignored by the parser.',
@@ -197,8 +197,19 @@ export function loadConfig(artifactRoot: string, options: LoadConfigOptions = {}
   };
 }
 
+/**
+ * True when `file` is `prefix` or lies under it, by whole path segments:
+ * `scripts` matches `scripts/a.sh` but not `scripts-extra/b.sh`. An empty
+ * prefix, `.`, or `./` matches the whole artifact.
+ */
+export function pathPrefixMatches(file: string, prefix: string): boolean {
+  const normalized = prefix.replace(/^(\.\/)+/, '').replace(/\/+$/, '');
+  if (normalized === '' || normalized === '.') return true;
+  return file === normalized || file.startsWith(`${normalized}/`);
+}
+
 export function isIgnored(finding: Finding, config: CasefileConfig): boolean {
   return config.ignore.some(
-    (rule) => rule.ruleId === finding.ruleId && (rule.path === undefined || finding.file.startsWith(rule.path)),
+    (rule) => rule.ruleId === finding.ruleId && (rule.path === undefined || pathPrefixMatches(finding.file, rule.path)),
   );
 }

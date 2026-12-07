@@ -12,9 +12,10 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { CONFIG_FILENAME, renderStarterConfig } from './config.js';
 import { DiscoveryError } from './discover.js';
+import { describeChange, describeEntry } from './capabilities.js';
 import { createLock, LockValidationError, parseLock, verifyArtifact } from './lock.js';
 import { atomicWriteText, validateExternalDestination, type SafeDestination } from './output.js';
-import { renderMarkdown, TOOL_VERSION } from './report.js';
+import { renderMarkdown, sanitizeText, TOOL_VERSION } from './report.js';
 import { renderSarif } from './sarif.js';
 import { scanArtifact } from './scan.js';
 import { defaultDbPath, ReportStore } from './store.js';
@@ -22,16 +23,20 @@ import type { Report } from './types.js';
 
 type FailOn = 'critical' | 'warning' | 'none';
 
+/** Capability changes listed per class in text output; --json has all of them. */
+const CAPABILITY_LINES = 25;
+
 function shouldFail(report: Report, failOn: FailOn): boolean {
   if (failOn === 'none') return false;
   if (failOn === 'critical') return report.summary.critical > 0;
   return report.summary.critical > 0 || report.summary.warning > 0;
 }
 
+/** Error text can quote a lock or a path the user did not write: sanitized before it reaches the terminal. */
 function errorMessage(error: unknown): string {
-  if (error instanceof LockValidationError) return `invalid lock: ${error.message}`;
-  if (error instanceof DiscoveryError) return error.message;
-  return (error as Error).message;
+  if (error instanceof LockValidationError) return sanitizeText(`invalid lock: ${error.message}`);
+  if (error instanceof DiscoveryError) return sanitizeText(error.message);
+  return sanitizeText(String((error as Error)?.message ?? error));
 }
 
 const program = new Command();
@@ -81,7 +86,7 @@ program
         strict: opts.strict,
       });
     } catch (err) {
-      const message = err instanceof DiscoveryError ? err.message : `scan failed: ${(err as Error).message}`;
+      const message = err instanceof DiscoveryError ? errorMessage(err) : `scan failed: ${errorMessage(err)}`;
       console.error(`casefile: ${message}`);
       process.exitCode = 2;
       return;
@@ -120,7 +125,7 @@ program
         store.close();
       } catch (err) {
         // History persistence is best-effort; the scan result stands on its own.
-        console.error(`casefile: warning: could not record scan history: ${(err as Error).message}`);
+        console.error(`casefile: warning: could not record scan history: ${errorMessage(err)}`);
       }
     }
 
@@ -202,6 +207,26 @@ program
         console.log(
           `- findings: ${findings.added.length} added, ${findings.removed.length} removed, ${findings.changed.length} changed`,
         );
+        const caps = verification.drift.capabilities;
+        console.log(
+          `- capabilities: ${caps.added.length} added, ${caps.removed.length} removed, ${caps.widened.length} widened, ` +
+            `${caps.changed.length} changed, ${caps.narrowed.length} narrowed`,
+        );
+        const listed: Array<[string, string[]]> = [
+          ['added', caps.added.map(describeEntry)],
+          ['widened', caps.widened.map(describeChange)],
+          ['changed', caps.changed.map(describeChange)],
+          ['removed', caps.removed.map(describeEntry)],
+          ['narrowed', caps.narrowed.map(describeChange)],
+        ];
+        for (const [label, lines] of listed) {
+          // Lock entries are read from the lock file, so they are sanitized like scanned text.
+          for (const line of lines.slice(0, CAPABILITY_LINES)) console.log(`  ${label}: ${sanitizeText(line)}`);
+          if (lines.length > CAPABILITY_LINES) console.log(`  ${label}: … ${lines.length - CAPABILITY_LINES} more (see --json)`);
+        }
+        console.log(
+          '  (capabilities observed by static analysis; an unchanged list does not prove the update is safe)',
+        );
       }
       process.exitCode = verification.exact ? 0 : 1;
     } catch (error) {
@@ -231,8 +256,8 @@ program
       const message =
         code === 'EEXIST'
           ? `refusing to overwrite existing ${target}; edit it in place or choose another directory`
-          : `could not write ${target}: ${(error as Error).message}`;
-      console.error(`casefile: ${message}`);
+          : `could not write ${target}: ${errorMessage(error)}`;
+      console.error(`casefile: ${sanitizeText(message)}`);
       process.exitCode = 2;
       return;
     }
@@ -257,7 +282,7 @@ program
       rows = store.history(inputPath);
       store.close();
     } catch (err) {
-      console.error(`casefile: ${(err as Error).message}`);
+      console.error(`casefile: ${errorMessage(err)}`);
       process.exitCode = 2;
       return;
     }

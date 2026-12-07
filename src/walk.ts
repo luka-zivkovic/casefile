@@ -2,10 +2,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 /**
- * The ONLY directory excluded from walking (and therefore from both content
- * checks and the content hash). Everything else — including node_modules,
- * dist, venv — is scanned and hashed: vendored dirs are exactly where a
- * payload would hide.
+ * The ONLY entry excluded from walking (and therefore from both content
+ * checks and the content hash), and only at the artifact root: the root
+ * `.git` is the checkout's own metadata. A `.git` anywhere below the root is
+ * shipped content and is walked, analyzed, and hashed like everything else,
+ * as are node_modules, dist, and venv: vendored dirs are exactly where a
+ * payload would hide. Skill discovery still prunes every `.git` directory.
  */
 export const SKIP_DIRS = new Set(['.git']);
 
@@ -48,7 +50,7 @@ export interface WalkResult {
 }
 
 /**
- * Walk all files under `root` (skipping only `.git`), without following
+ * Walk all files under `root` (skipping only the root `.git`), without following
  * directory symlinks. Symlinked files are reported but not read through by
  * callers unless they choose to.
  */
@@ -65,9 +67,10 @@ export function walkArtifact(root: string): WalkResult {
       return;
     }
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      // Git metadata is excluded regardless of whether a worktree represents
-      // it as a directory, a `gitdir:` file, or a symlink.
-      if (SKIP_DIRS.has(entry.name)) continue;
+      // The root's git metadata is excluded regardless of whether a worktree
+      // represents it as a directory, a `gitdir:` file, or a symlink. Nested
+      // `.git` entries are artifact content and stay in the walk.
+      if (dir === root && SKIP_DIRS.has(entry.name)) continue;
       const abs = path.join(dir, entry.name);
       const rel = path.relative(root, abs).split(path.sep).join('/');
       if (entry.isSymbolicLink()) {

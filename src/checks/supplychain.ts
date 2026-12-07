@@ -15,9 +15,30 @@ const EXPECTED_BINARY_EXT = new Set([
   '.woff', '.woff2', '.ttf', '.otf', '.eot', '.mp3', '.mp4', '.wav',
 ]);
 
+/** Path of the innermost nested `.git` directory containing `rel`, if any. */
+function nestedGitDir(rel: string): string | undefined {
+  const parts = rel.split('/');
+  const index = parts.lastIndexOf('.git', parts.length - 2);
+  return index < 0 ? undefined : parts.slice(0, index + 1).join('/');
+}
+
 export function supplyChainCheck(ctx: CheckContext): Finding[] {
   const findings: Finding[] = [];
   const realRoot = fs.realpathSync(ctx.root);
+
+  // Git metadata below the root is shipped content: its hooks, config, and
+  // objects are hashed and analyzed, and each nested repository is named once.
+  const gitDirs = [...new Set(ctx.files.map((f) => nestedGitDir(f.rel)).filter((d): d is string => d !== undefined))].sort();
+  for (const dir of gitDirs) {
+    findings.push(
+      finding(
+        'supplychain/nested-git-metadata',
+        'warning',
+        'artifact ships git metadata (hooks, config, objects) below its root; it is hashed and analyzed as content, and its object store cannot be reviewed as text',
+        dir,
+      ),
+    );
+  }
 
   for (const entry of ctx.files) {
     if (entry.isSymlink) {
@@ -45,6 +66,8 @@ export function supplyChainCheck(ctx: CheckContext): Finding[] {
     }
 
     if (isBinaryFile(entry.abs)) {
+      // Compressed git objects are covered by the nested-git-metadata finding.
+      if (nestedGitDir(entry.rel) !== undefined) continue;
       const ext = path.extname(entry.abs).toLowerCase();
       const expected = EXPECTED_BINARY_EXT.has(ext);
       findings.push(
